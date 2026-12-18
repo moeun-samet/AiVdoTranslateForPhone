@@ -1,0 +1,10 @@
+name: ffmpeg_kit_flutter_new_min
+description: Shim forwarding ffmpeg_kit_flutter_new_min to ffmpeg_kit_flutter_new.
+version: 3.7.2
+publish_to: none
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  ffmpeg_kit_flutter_new: ^6.0.0
