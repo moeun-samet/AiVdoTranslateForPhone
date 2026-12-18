@@ -33,7 +33,7 @@ class _VideoScanOverlayState extends State<VideoScanOverlay> with SingleTickerPr
       vsync: this,
       duration: const Duration(milliseconds: 2100),
     );
-    if (widget.isActive) {
+    if (widget.isActive && widget.badgeLabel == 'AI SCANNING') {
       _controller.repeat(reverse: true);
     }
   }
@@ -41,9 +41,10 @@ class _VideoScanOverlayState extends State<VideoScanOverlay> with SingleTickerPr
   @override
   void didUpdateWidget(covariant VideoScanOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.isActive && !_controller.isAnimating) {
+    final shouldAnimate = widget.isActive && widget.badgeLabel == 'AI SCANNING';
+    if (shouldAnimate && !_controller.isAnimating) {
       _controller.repeat(reverse: true);
-    } else if (!widget.isActive && _controller.isAnimating) {
+    } else if (!shouldAnimate && _controller.isAnimating) {
       _controller.stop();
     }
   }
@@ -78,7 +79,8 @@ class _VideoScanOverlayState extends State<VideoScanOverlay> with SingleTickerPr
               ),
             ),
 
-            // Animated laser sweep curtain + glowing beam (isolated RepaintBoundary for 60fps)
+            // Animated laser sweep curtain + glowing beam (paused during heavy MP4 render for zero scroll lag)
+            if (widget.badgeLabel == 'AI SCANNING')
             RepaintBoundary(
               child: LayoutBuilder(
                 builder: (context, constraints) {

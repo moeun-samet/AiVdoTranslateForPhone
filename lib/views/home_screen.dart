@@ -387,6 +387,13 @@ class _HomeScreenState extends State<HomeScreen> {
           sizeInBytes: file.size,
         ),
       );
+      if (context.mounted) {
+        showLiquidToast(
+          context,
+          provider.tr('Video imported successfully!', 'ទាញយកវីដេអូបានជោគជ័យ!'),
+          isSuccess: true,
+        );
+      }
     }
   }
 
@@ -514,7 +521,19 @@ class _HomeScreenState extends State<HomeScreen> {
             )
           else if (provider.result == null && provider.dubbedAudioPath == null)
             InkWell(
-              onTap: provider.startTranslation,
+              onTap: () async {
+                await provider.startTranslation();
+                if (context.mounted && provider.status == AppStateStatus.completed) {
+                  showLiquidToast(
+                    context,
+                    provider.tr(
+                      'Translation & dubbing complete! Ready to export.',
+                      'បកប្រែ និងបញ្ចូលសំឡេងជោគជ័យ! រួចរាល់សម្រាប់នាំចេញ។',
+                    ),
+                    isSuccess: true,
+                  );
+                }
+              },
               borderRadius: BorderRadius.circular(18),
               child: LiquidGlassCard(
                 borderRadius: 18,
@@ -550,7 +569,10 @@ class _HomeScreenState extends State<HomeScreen> {
                         if (res != null && context.mounted) {
                           showLiquidToast(
                             context,
-                            '${provider.tr('Saved to Gallery', 'បានរក្សាទុកទៅ Gallery')}: ${res.displayLocation ?? res.filePath}',
+                            provider.tr(
+                              'Video exported to Gallery successfully!',
+                              'នាំចេញវីដេអូទៅ Gallery ជោគជ័យ!',
+                            ),
                             isSuccess: true,
                           );
                         }
@@ -593,7 +615,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   const SizedBox(width: 8),
                   InkWell(
                     onTap: () => SharePlus.instance.share(
-                      ShareParams(files: [XFile(provider.lastExportResult!.filePath)]),
+                      ShareParams(files: [XFile(provider.lastExportResult!.filePath, mimeType: 'video/mp4')]),
                     ),
                     borderRadius: BorderRadius.circular(18),
                     child: LiquidGlassCard(

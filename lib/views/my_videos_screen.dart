@@ -159,8 +159,7 @@ class _MyVideosScreenState extends State<MyVideosScreen> {
                 onPressed: () {
                   SharePlus.instance.share(
                     ShareParams(
-                      files: [XFile(item.filePath)],
-                      text: item.fileName,
+                      files: [XFile(item.filePath, mimeType: 'video/mp4')],
                     ),
                   );
                 },

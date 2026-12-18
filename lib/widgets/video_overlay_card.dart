@@ -16,12 +16,17 @@ class VideoOverlayCard extends StatelessWidget {
         await provider.updateSettings(
           provider.settings.copyWith(logoPath: res.files.single.path!),
         );
+        if (context.mounted) {
+          showLiquidToast(
+            context,
+            provider.tr('Logo added successfully!', 'បន្ថែម Logo បានជោគជ័យ!'),
+            isSuccess: true,
+          );
+        }
       }
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Logo pick error: $e'), backgroundColor: AppTheme.accentError),
-      );
+      showLiquidToast(context, 'Logo pick error: $e', isError: true);
     }
   }
 

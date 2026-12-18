@@ -94,15 +94,17 @@ class _VideoUploadCardState extends State<VideoUploadCard> {
             sizeInBytes: file.size,
           ),
         );
+        if (context.mounted) {
+          showLiquidToast(
+            context,
+            provider.tr('Video imported successfully!', 'ទាញយកវីដេអូបានជោគជ័យ!'),
+            isSuccess: true,
+          );
+        }
       }
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('File selection error: $e'),
-          backgroundColor: AppTheme.accentError,
-        ),
-      );
+      showLiquidToast(context, 'File selection error: $e', isError: true);
     }
   }
 
@@ -744,12 +746,11 @@ class _VideoUploadCardState extends State<VideoUploadCard> {
                 onTap: hasDubPreview
                     ? () => setState(() => _useDubbedPreview = !_useDubbedPreview)
                     : () {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(provider.tr(
-                              'Tap "Dub to Khmer" first to preview dubbed audio.',
-                              'សូមចុច "បញ្ចូលសំឡេងខ្មែរ" ជាមុនសិន ដើម្បីស្ដាប់សាកល្បង។',
-                            )),
+                        showLiquidToast(
+                          context,
+                          provider.tr(
+                            'Tap "Translate Video" first to preview dubbed audio.',
+                            'សូមចុច "បកប្រែវីដេអូ" ជាមុនសិន ដើម្បីស្ដាប់សាកល្បង។',
                           ),
                         );
                       },
