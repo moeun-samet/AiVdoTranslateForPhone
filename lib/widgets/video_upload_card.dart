@@ -686,7 +686,9 @@ class _VideoUploadCardState extends State<VideoUploadCard> {
               InkWell(
                 onTap: ready
                     ? () => playing ? ctrl.pause() : ctrl.play()
-                    : () => _pickVideo(context),
+                    : (provider.selectedVideo == null && !isScanning
+                        ? () => _pickVideo(context)
+                        : null),
                 borderRadius: BorderRadius.circular(20),
                 child: Container(
                   width: 34,
