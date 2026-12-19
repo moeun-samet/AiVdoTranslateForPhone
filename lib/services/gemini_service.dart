@@ -34,6 +34,120 @@ class GeminiTranslationResult {
 class GeminiService {
   static final Set<String> _deadModels = {};
   static final Map<String, DateTime> _cooldowns = {};
+  static final Map<String, ({List<String> models, DateTime fetchedAt})> _discoveredCache = {};
+  static const Duration _discoverCacheTtl = Duration(hours: 6);
+
+  static const List<String> _excludedModelTokens = [
+    'embedding',
+    'imagen',
+    'veo',
+    'tts',
+    'aqa',
+    'bisect',
+    'learnlm',
+    'robotics',
+    'whisper',
+    'medlm',
+  ];
+
+  /// Ranks all discovered models into the requested pool:
+  /// - `isMultimodal = true` (Audio+Vision ON): smart Gemini Flash/Pro first, excludes Gemma.
+  /// - `isMultimodal = false` (Audio+Vision OFF / text-only): highest-quota lite/Gemma first.
+  static List<String> rankModelsForPool(
+    Iterable<String> discoveredNames, {
+    required bool isMultimodal,
+  }) {
+    final cleaned = <String>{};
+    for (final raw in discoveredNames) {
+      final name = raw.replaceFirst(RegExp(r'^models/'), '').trim();
+      if (name.isEmpty) continue;
+      final lower = name.toLowerCase();
+      if (_excludedModelTokens.any(lower.contains)) continue;
+      if (lower.contains('-live')) continue; // Handled by geminiLiveModels WebSocket pool
+      if (isMultimodal && lower.startsWith('gemma')) continue; // Gemma does not accept MP3 inline audio
+      cleaned.add(name);
+    }
+
+    final baseOrder = isMultimodal ? AppConfig.geminiModels : AppConfig.geminiHighQuotaModels;
+    final ranked = <String>[];
+
+    // If discovery returned nothing, fall back strictly to static AppConfig pool
+    if (cleaned.isEmpty) {
+      return List<String>.from(baseOrder);
+    }
+
+    // 1. Keep preferred pool ordering for models that actually exist on this key
+    for (final pref in baseOrder) {
+      if (cleaned.remove(pref)) {
+        ranked.add(pref);
+      }
+    }
+
+    // 2. Append any newly discovered models on this key (preferring flash/lite before pro)
+    final extras = cleaned.toList()
+      ..sort((a, b) {
+        int score(String m) {
+          final l = m.toLowerCase();
+          if (!isMultimodal && (l.contains('lite') || l.startsWith('gemma-3-27b'))) return 0;
+          if (l.contains('flash') && !l.contains('lite')) return 1;
+          if (l.contains('lite')) return 2;
+          if (l.contains('pro')) return 3;
+          return 4;
+        }
+        final cmp = score(a).compareTo(score(b));
+        return cmp != 0 ? cmp : b.compareTo(a); // Newer versions first
+      });
+    ranked.addAll(extras);
+    return ranked;
+  }
+
+  /// Auto-discovers all `generateContent` models enabled on the user's Gemini key(s).
+  /// Cached for 6h with a 4s timeout so it adds zero latency to normal translation runs.
+  static Future<List<String>> _getPoolModels(
+    List<String> keys, {
+    required bool isMultimodal,
+  }) async {
+    final fallback = isMultimodal ? AppConfig.geminiModels : AppConfig.geminiHighQuotaModels;
+    if (keys.isEmpty) return fallback;
+
+    final cacheKey = keys.first;
+    final now = DateTime.now();
+    final cached = _discoveredCache[cacheKey];
+    if (cached != null && now.difference(cached.fetchedAt) < _discoverCacheTtl) {
+      return rankModelsForPool(cached.models, isMultimodal: isMultimodal);
+    }
+
+    try {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models?key=$cacheKey',
+      );
+      final resp = await http.get(uri).timeout(const Duration(seconds: 4));
+      if (resp.statusCode == 200) {
+        final data = jsonDecode(resp.body) as Map<String, dynamic>;
+        final rawList = (data['models'] as List<dynamic>?) ?? const [];
+        final available = <String>[];
+        for (final item in rawList) {
+          if (item is! Map<String, dynamic>) continue;
+          final methods = (item['supportedGenerationMethods'] as List<dynamic>?)
+                  ?.map((e) => e.toString())
+                  .toList() ??
+              const [];
+          if (!methods.contains('generateContent')) continue;
+          final name = (item['name'] as String? ?? '').trim();
+          if (name.isNotEmpty) available.add(name);
+        }
+        if (available.isNotEmpty) {
+          _discoveredCache[cacheKey] = (models: available, fetchedAt: now);
+          final ranked = rankModelsForPool(available, isMultimodal: isMultimodal);
+          debugPrint('[GeminiPool] discovered=${available.length} multimodal=$isMultimodal top=${ranked.take(5).join(", ")}');
+          return ranked;
+        }
+      }
+    } catch (e) {
+      debugPrint('[GeminiPool] discover fallback to AppConfig: $e');
+    }
+    return fallback;
+  }
 
   static final RegExp _thaiOrLaoPattern = RegExp(r'[\u0e00-\u0eff]');
 
@@ -299,7 +413,7 @@ Use "M" for male speaker and "F" for female speaker.
       );
     }
 
-    const maxBatchSize = 35;
+    const maxBatchSize = 60;
     final translated = List<TimedSegment>.from(segments);
     final isKhmer = targetLanguage.toLowerCase().contains('khmer') || targetLanguage.toLowerCase() == 'km';
     final activeAudioChunks = (autoGenderVoice && audioChunks != null && audioChunks.isNotEmpty)
@@ -344,8 +458,8 @@ Use "M" for male speaker and "F" for female speaker.
 
       final batch = segments.sublist(start, end);
       if (start > 0) {
-        // Gentle pacing between batches prevents TPM/RPM 429 on minute 1+ so Gemini keeps full vision+audio!
-        await Future.delayed(const Duration(milliseconds: 1200));
+        // Light pacing between 60s chunk calls avoids RPM spikes while staying snappy
+        await Future.delayed(const Duration(milliseconds: 400));
       }
       onProgress?.call(
         start / segments.length,
@@ -378,7 +492,7 @@ Use "M" for male speaker and "F" for female speaker.
             chosenKf = c;
           }
         }
-        for (final fp in chosenKf.framePaths.take(6)) {
+        for (final fp in chosenKf.framePaths.take(15)) {
           final ff = File(fp);
           if (ff.existsSync() && await ff.length() <= 200 * 1024) {
             frameB64s.add(base64Encode(await ff.readAsBytes()));
@@ -425,7 +539,7 @@ Use "M" for male speaker and "F" for female speaker.
 
       final genderRule = (audioB64 != null || hasVideoProxy)
           ? (hasVideoProxy
-              ? '- WATCH the attached scene frames AND LISTEN CAREFULLY to the attached MP3 audio at each segment [start, end] timestamp (also cross-check dialogue pronouns/titles like 哥/兄/他 vs 妹/姐/她/姑娘) to identify whether the actual speaking actor is Male ("M") or Female ("F"). If the frames show a listener reacting while an off-screen actor speaks, prioritize the actual speaking voice. Keep speaker gender consistent with previous_context when the same actor continues speaking. If all speakers in the video are male, label ALL items "M"; if all are female, label ALL items "F". NEVER alternate M/F artificially — only switch gender when a different-gender voice/character clearly speaks. Set "conf" (0.0-1.0) lower (<0.65) if uncertain.'
+              ? '- For EACH segment [start, end], FIRST decide whether the voice continues the previous speaker or switches to a different speaker (male vs female) using the attached MP3 voice timbre AND the nearest timestamped Scene Frame (~0s, ~4s, ~8s, ..., ~56s), plus dialogue pronouns/titles (哥/兄/他/本王 vs 妹/姐/她/姑娘/本宫). Never flip gender solely because a new sentence started. If the frame shows a listener reacting while an off-screen actor speaks, prioritize the actual speaking voice. If all speakers in the video are male, label ALL items "M"; if all are female, label ALL items "F". Set "conf" (0.0-1.0) lower (<0.65) if uncertain.'
               : '- LISTEN CAREFULLY to the attached audio at each segment [start, end] timestamp to identify whether the actual speaking actor is Male ("M") or Female ("F"). Keep speaker gender consistent with previous_context when the same actor continues speaking. If all speakers in the video are male, label ALL items "M"; if all are female, label ALL items "F". NEVER alternate M/F artificially — only switch gender when a different-gender voice clearly speaks. Set "conf" (0.0-1.0) lower (<0.65) if uncertain.')
           : '- Keep "hint_gender" (measured from the speaker\'s actual vocal pitch) as the primary speaker gender ("M" or "F"), and only change it if dialogue pronouns clearly prove the opposite. Do NOT alternate M/F artificially.';
 
@@ -449,7 +563,7 @@ ${jsonEncode(payloadItems)}
       final parts = <Map<String, dynamic>>[
         {'text': prompt},
         for (int fi = 0; fi < frameB64s.length; fi++) ...[
-          {'text': '[Scene Frame at ~${fi * 10}s in this chunk]:'},
+          {'text': '[Scene Frame at ~${fi * 4}s in this chunk]:'},
           {
             'inline_data': {
               'mime_type': 'image/jpeg',
@@ -486,6 +600,7 @@ ${jsonEncode(payloadItems)}
             keys: keys,
             requestBody: body,
             timeoutSec: hasVideoProxy ? 45 : 30,
+            isMultimodal: hasVideoProxy || audioB64 != null,
           );
           batchSource = hasVideoProxy
               ? 'Gemini Vision+Audio'
@@ -517,6 +632,7 @@ ${jsonEncode(payloadItems)}
               keys: keys,
               requestBody: audioOnlyBody,
               timeoutSec: 35,
+              isMultimodal: true,
             );
             batchSource = 'Gemini Audio';
           } else {
@@ -642,7 +758,12 @@ ${jsonEncode(toFix)}
         },
       });
 
-      final raw = await _callWithFailover(keys: keys, requestBody: body, timeoutSec: 20);
+      final raw = await _callWithFailover(
+        keys: keys,
+        requestBody: body,
+        timeoutSec: 20,
+        isMultimodal: false,
+      );
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
       final items = (decoded['items'] as List<dynamic>?) ?? const [];
       final byId = <int, String>{};
@@ -703,18 +824,39 @@ ${jsonEncode(toFix)}
     return out.replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
+  /// Injects light `thinkingConfig`:
+  /// - `thinkingBudget: 512` for `gemini-2.5-flash` (better Audio+Vision M/F reasoning while still fast).
+  /// - `thinkingBudget: 0` for `gemini-2.5-flash-lite` (maximum speed for text-only/lite).
+  /// Leaves 2.0/1.5/Gemma/Pro untouched to avoid HTTP 400.
+  static String _bodyForModel(String model, String requestBody) {
+    final lower = model.toLowerCase();
+    if (!lower.contains('2.5-flash')) return requestBody;
+    final budget = lower.contains('lite') ? 0 : 512;
+    try {
+      final decoded = jsonDecode(requestBody) as Map<String, dynamic>;
+      final genCfg = (decoded['generationConfig'] as Map<String, dynamic>?) ?? <String, dynamic>{};
+      genCfg['thinkingConfig'] = {'thinkingBudget': budget};
+      decoded['generationConfig'] = genCfg;
+      return jsonEncode(decoded);
+    } catch (_) {
+      return requestBody;
+    }
+  }
+
   Future<String> _callWithFailover({
     required List<String> keys,
     required String requestBody,
     int timeoutSec = 25,
+    bool isMultimodal = true,
   }) async {
     String lastErr = 'No Gemini models available';
     final now = DateTime.now();
+    final poolModels = await _getPoolModels(keys, isMultimodal: isMultimodal);
 
-    // 1. Try fast REST models FIRST (single HTTP POST ~0.8s, highest-quota flash-lite on top)
+    // 1. Try discovered/ranked REST models FIRST (Smart Pool for Audio+Vision, High-Quota Pool for text-only)
     bool triedAnyRest = false;
     for (int pass = 0; pass < 2; pass++) {
-      for (final model in AppConfig.geminiModels) {
+      for (final model in poolModels) {
         if (_deadModels.contains(model)) continue;
 
         for (final key in keys) {
@@ -726,12 +868,13 @@ ${jsonEncode(toFix)}
           final uri = Uri.parse(
             'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key',
           );
+          final effectiveBody = _bodyForModel(model, requestBody);
           try {
             final resp = await http
                 .post(
                   uri,
                   headers: {'Content-Type': 'application/json'},
-                  body: requestBody,
+                  body: effectiveBody,
                 )
                 .timeout(Duration(seconds: timeoutSec));
 

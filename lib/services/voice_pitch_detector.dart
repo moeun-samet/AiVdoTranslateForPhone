@@ -32,7 +32,7 @@ class VoicePitchDetector {
         if (!File(chunk.path).existsSync()) continue;
         final pcmPath = '${tmpDir.path}/pitch_${DateTime.now().millisecondsSinceEpoch}_$cIdx.pcm';
         final session = await FFmpegKit.execute(
-          '-y -i "${chunk.path}" -vn -af "highpass=f=70,lowpass=f=400" -ac 1 -ar $_sampleRate -f s16le "$pcmPath"',
+          '-y -threads 1 -i "${chunk.path}" -vn -af "highpass=f=70,lowpass=f=400" -ac 1 -ar $_sampleRate -f s16le "$pcmPath"',
         );
         final rc = await session.getReturnCode();
         if (!ReturnCode.isSuccess(rc) || !File(pcmPath).existsSync()) continue;

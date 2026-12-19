@@ -339,7 +339,7 @@ class TtsService {
     int completed = 0;
     int okCount = 0;
 
-    const concurrency = 12;
+    const concurrency = 8;
     for (int i = 0; i < segments.length; i += concurrency) {
       if (isCancelled?.call() == true) break;
       final end = (i + concurrency).clamp(0, segments.length);

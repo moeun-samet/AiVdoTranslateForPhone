@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:ai_video_translat/config/app_config.dart';
 import 'package:ai_video_translat/main.dart';
 import 'package:ai_video_translat/models/translation_model.dart';
+import 'package:ai_video_translat/services/gemini_service.dart';
 import 'package:ai_video_translat/services/voice_pitch_detector.dart';
 
 void main() {
@@ -107,5 +108,32 @@ void main() {
     expect(TtsVoice.forGenderAndLanguage('km', 'M', TtsVoice.sreymom).id, TtsVoice.piseth.id);
     expect(TtsVoice.forGenderAndLanguage('km', 'Female', TtsVoice.piseth).id, TtsVoice.sreymom.id);
     expect(TtsVoice.forGenderAndLanguage('km', 'F', TtsVoice.piseth).id, TtsVoice.sreymom.id);
+  });
+
+  test('GeminiService.rankModelsForPool separates Smart Multimodal vs High-Quota Free pools', () {
+    const rawModels = [
+      'models/gemini-2.5-flash-lite',
+      'models/gemini-2.5-flash',
+      'models/gemini-2.0-flash',
+      'models/gemini-2.5-pro',
+      'models/gemma-3-27b-it',
+      'models/text-embedding-004',
+      'models/gemini-3-flash-preview',
+      'models/gemini-live-2.5-flash-preview',
+    ];
+
+    final mmPool = GeminiService.rankModelsForPool(rawModels, isMultimodal: true);
+    expect(mmPool.first, 'gemini-2.5-flash');
+    expect(mmPool, contains('gemini-2.0-flash'));
+    expect(mmPool, contains('gemini-2.5-pro'));
+    expect(mmPool, contains('gemini-3-flash-preview'));
+    expect(mmPool, isNot(contains('gemma-3-27b-it')));
+    expect(mmPool, isNot(contains('text-embedding-004')));
+    expect(mmPool, isNot(contains('gemini-live-2.5-flash-preview')));
+
+    final freePool = GeminiService.rankModelsForPool(rawModels, isMultimodal: false);
+    expect(freePool.first, 'gemini-2.5-flash-lite');
+    expect(freePool, contains('gemma-3-27b-it'));
+    expect(freePool.indexOf('gemma-3-27b-it') < freePool.indexOf('gemini-2.5-flash'), isTrue);
   });
 }

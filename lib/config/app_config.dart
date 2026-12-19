@@ -9,18 +9,38 @@ class AppConfig {
     'gemini-2.0-flash-live-001',
   ];
 
+  /// Smart Multimodal Pool (Audio+Vision M/F separation ON):
+  /// Option A — gemini-2.5-flash #1 (best accuracy + long free quota),
+  /// rotating cleanly to 2.0-flash -> 2.5-pro -> flash-latest -> flash-lite on 429.
   static const List<String> geminiModels = [
     'gemini-2.5-flash',
     'gemini-2.0-flash',
+    'gemini-2.5-pro',
+    'gemini-flash-latest',
     'gemini-2.5-flash-lite',
     'gemini-2.0-flash-lite',
     'gemini-flash-lite-latest',
-    'gemini-flash-latest',
     'gemini-1.5-flash',
     'gemini-1.5-flash-8b',
-    'gemini-2.5-pro',
     'gemini-1.5-pro',
     'gemini-pro-latest',
+  ];
+
+  /// High-Quota Free Pool (Audio+Vision OFF / text-only):
+  /// Uses highest-quota lite/Gemma models first to preserve 2.5-flash/pro for Audio+Vision.
+  static const List<String> geminiHighQuotaModels = [
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash-lite',
+    'gemini-flash-lite-latest',
+    'gemma-3-27b-it',
+    'gemma-3-12b-it',
+    'gemini-2.0-flash',
+    'gemini-2.5-flash',
+    'gemini-flash-latest',
+    'gemini-1.5-flash-8b',
+    'gemini-1.5-flash',
+    'gemini-2.5-pro',
+    'gemini-1.5-pro',
   ];
 
   // Licensing (Settings encryption key kept stable for device_configs cloud backup)
