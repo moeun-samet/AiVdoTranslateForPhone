@@ -24,8 +24,8 @@ class VideoProbeInfo {
 }
 
 class FfmpegService {
-  static const double chunkSec = 240.0;
-  static const double chunkOverlapSec = 1.5;
+  static const double chunkSec = 60.0;
+  static const double chunkOverlapSec = 1.0;
 
   Future<void> cancelAll() async {
     await FFmpegKit.cancel();
@@ -118,7 +118,7 @@ class FfmpegService {
       onProgress?.call(0.3, 'Extracting 16kHz audio track...');
       final outPath = '${workDir.path}/chunk_0.mp3';
       final session = await FFmpegKit.execute(
-        '-y -i "$videoPath" -vn -ac 1 -ar 16000 -b:a 48k "$outPath"',
+        '-y -i "$videoPath" -vn -ac 1 -ar 16000 -b:a 24k "$outPath"',
       );
       final rc = await session.getReturnCode();
       if (!ReturnCode.isSuccess(rc)) {
@@ -137,7 +137,8 @@ class FfmpegService {
       onProgress?.call(idx / totalChunks, 'Extracting audio chunk ${idx + 1}/$totalChunks...');
       final outPath = '${workDir.path}/chunk_$idx.mp3';
       final session = await FFmpegKit.execute(
-        '-y -ss ${cursor.toStringAsFixed(2)} -t ${chunkSec.toStringAsFixed(2)} -i "$videoPath" -vn -ac 1 -ar 16000 -b:a 48k "$outPath"',
+        '-y -ss ${cursor.toStringAsFixed(2)} -t ${chunkSec.toStringAsFixed(2)} -i "$videoPath" '
+        '-vn -ac 1 -ar 16000 -b:a 24k "$outPath"',
       );
       final rc = await session.getReturnCode();
       if (!ReturnCode.isSuccess(rc)) {
@@ -148,6 +149,59 @@ class FfmpegService {
       idx++;
     }
     onProgress?.call(1.0, 'Extracted $idx audio chunks.');
+    return chunks;
+  }
+
+  /// Extracts ultra-fast 320px JPEG keyframes (1 frame every 4s, ~120KB/min) per 60s window
+  /// so Gemini can visually see characters alongside the MP3 audio chunk with 100% codec
+  /// compatibility on minimal LGPL FFmpeg builds and zero export quality loss.
+  Future<List<({List<String> framePaths, double offsetSec})>> extractVisionKeyframes({
+    required String videoPath,
+    required double totalDurationSec,
+    List<double>? chunkOffsets,
+    void Function(double progress, String status)? onProgress,
+  }) async {
+    final tmpDir = await getTemporaryDirectory();
+    final workDir = Directory('${tmpDir.path}/vision_frames_${DateTime.now().millisecondsSinceEpoch}');
+    await workDir.create(recursive: true);
+
+    final dur = totalDurationSec > 0 ? totalDurationSec : 240.0;
+    const chunkWindowSec = chunkSec;
+    final offsets = (chunkOffsets != null && chunkOffsets.isNotEmpty)
+        ? chunkOffsets
+        : <double>[
+            for (double c = 0.0; c < dur; c += chunkWindowSec) c,
+          ];
+    final totalChunks = offsets.length;
+    final chunks = <({List<String> framePaths, double offsetSec})>[];
+
+    for (int idx = 0; idx < offsets.length; idx++) {
+      final cursor = offsets[idx];
+      onProgress?.call(idx / totalChunks, 'Capturing scene frames ${idx + 1}/$totalChunks...');
+      final subDir = Directory('${workDir.path}/c$idx');
+      await subDir.create(recursive: true);
+      final segDur = (dur - cursor).clamp(1.0, chunkWindowSec);
+      final pattern = '${subDir.path}/f_%03d.jpg';
+
+      final session = await FFmpegKit.execute(
+        '-y -ss ${cursor.toStringAsFixed(2)} -t ${segDur.toStringAsFixed(2)} -i "$videoPath" '
+        '-vf "fps=0.10,scale=320:-2" -q:v 8 -frames:v 6 "$pattern"',
+      );
+      final rc = await session.getReturnCode();
+      if (ReturnCode.isSuccess(rc)) {
+        final frames = subDir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.jpg'))
+            .map((f) => f.path)
+            .toList()
+          ..sort();
+        if (frames.isNotEmpty) {
+          chunks.add((framePaths: frames, offsetSec: cursor));
+        }
+      }
+    }
+    onProgress?.call(1.0, 'Scene frames ready.');
     return chunks;
   }
 
@@ -225,6 +279,50 @@ class FfmpegService {
       return outPath;
     }
 
+    // Probe all segment durations first so we can compute a strict non-overlapping sequential timeline
+    final allRawDurations = <double>[];
+    for (int i = 0; i < validSegs.length; i += 12) {
+      final slice = validSegs.sublist(i, (i + 12).clamp(0, validSegs.length));
+      allRawDurations.addAll(
+        await Future.wait(slice.map((seg) => probeAudioDuration(seg.audioPath!))),
+      );
+    }
+
+    // Pre-compute non-overlapping start/duration/tempo for every segment across the entire video
+    final placed = <({double startSec, double slotDur, double tempo})>[];
+    double prevActualEnd = 0.0;
+    for (int i = 0; i < validSegs.length; i++) {
+      final seg = validSegs[i];
+      final rawDur = allRawDurations[i];
+      // Edge-TTS MP3s carry ~0.12s leading + ~0.13s trailing silence; subtract both so atempo stays natural and unhurried
+      final effectiveDur = rawDur > 0.25 ? (rawDur - 0.25).clamp(0.15, rawDur) : rawDur;
+
+      // Never start before the previous sentence finishes + 120ms clean breathing gap
+      final minStart = prevActualEnd > 0 ? prevActualEnd + 0.12 : 0.0;
+      final guaranteedStart = math.max(seg.start, minStart);
+
+      final nextSegStart = (i + 1 < validSegs.length)
+          ? validSegs[i + 1].start
+          : seg.end + 1.0;
+      final naturalEnd = math.max(seg.end, nextSegStart - 0.12);
+      final targetSlot = (naturalEnd - guaranteedStart).clamp(0.45, 3600.0);
+
+      double tempo = voiceSpeed.clamp(0.85, 1.25);
+      double playedDur = targetSlot;
+      if (effectiveDur > 0.1) {
+        final needed = (effectiveDur / targetSlot) * voiceSpeed;
+        if (needed > 1.02) {
+          tempo = needed.clamp(1.0, 1.85);
+        }
+        // Finish the full spoken sentence without chopping words off mid-clause
+        final neededDur = effectiveDur / tempo;
+        playedDur = math.max(0.25, math.min(neededDur, targetSlot + 0.65));
+      }
+
+      prevActualEnd = guaranteedStart + playedDur;
+      placed.add((startSec: guaranteedStart, slotDur: playedDur, tempo: tempo));
+    }
+
     // Mix in batches of 12 segments so FFmpeg stays light on low-RAM phones
     const batchSize = 12;
     final batchFiles = <String>[];
@@ -241,41 +339,18 @@ class FfmpegService {
       final filters = StringBuffer();
       final mixPads = StringBuffer();
 
-      final rawDurations = await Future.wait(
-        slice.map((seg) => probeAudioDuration(seg.audioPath!)),
-      );
-
       for (int i = 0; i < slice.length; i++) {
         final seg = slice[i];
         final globalIdx = b + i;
+        final slot = placed[globalIdx];
         inputs.write(' -i "${seg.audioPath}"');
-        final rawDur = rawDurations[i];
-        final nextStart = (globalIdx + 1 < validSegs.length)
-            ? validSegs[globalIdx + 1].start
-            : seg.end + 0.85;
-        // Allow gentle breathing room into silent gaps before the next line so Khmer speech never rushes
-        final maxEnd = (nextStart > seg.start + 0.25)
-            ? math.min(nextStart - 0.05, seg.end + 0.85)
-            : seg.end;
-        final slotDur = (maxEnd - seg.start).clamp(0.30, 3600.0);
 
-        double tempo = voiceSpeed.clamp(0.85, 1.25);
-        if (rawDur > 0.1) {
-          // Trim ~0.12s Edge-TTS leading silence before fitting naturally without chipmunk rushing
-          final effectiveDur = (rawDur - 0.12).clamp(0.15, rawDur);
-          final needed = (effectiveDur / slotDur) * voiceSpeed;
-          if (needed > 1.03) {
-            tempo = needed.clamp(1.0, 1.28);
-          }
-        }
-
-        // Start 60ms earlier (clamped >= 0) to compensate for MP3/AAC frame attack so voice hits right on mouth opening
-        final delayMs = ((seg.start - 0.06).clamp(0.0, 86400.0) * 1000).round();
-        final tempoFilter = _buildAtempoChain(tempo);
-        // Always strip Edge-TTS leading silence so speech starts right on lip movement
+        final delayMs = (slot.startSec * 1000).round();
+        final tempoFilter = _buildAtempoChain(slot.tempo);
+        // Always strip Edge-TTS leading silence so speech starts crisply on slot
         const leadTrim = 'silenceremove=start_periods=1:start_duration=0.01:start_threshold=-50dB,';
-        final fadeStart = (slotDur - 0.025).clamp(0.0, slotDur).toStringAsFixed(3);
-        final slotTrim = 'atrim=0:${slotDur.toStringAsFixed(3)},afade=t=out:st=$fadeStart:d=0.025,';
+        final fadeStart = (slot.slotDur - 0.025).clamp(0.0, slot.slotDur).toStringAsFixed(3);
+        final slotTrim = 'atrim=0:${slot.slotDur.toStringAsFixed(3)},afade=t=out:st=$fadeStart:d=0.025,';
         filters.write(
           '[$i:a]aformat=sample_rates=44100:channel_layouts=stereo,$leadTrim$tempoFilter,$slotTrim'
           'adelay=$delayMs|$delayMs[a$i];',
@@ -321,6 +396,28 @@ class FfmpegService {
   }
 
   /// Cleans up temporary STT chunks and intermediate dubbed WAVs to save storage on budget phones.
+  /// Removes stale temporary run artifacts (`dubbed_track_*`, `preview_dubbed_*`,
+  /// `stt_chunks_*`, `vision_frames_*`) without touching `file_picker/`, `thumbs/`, or `tts_cache/`.
+  Future<void> cleanupRunArtifacts() async {
+    try {
+      final tmpDir = await getTemporaryDirectory();
+      if (!await tmpDir.exists()) return;
+      for (final entity in tmpDir.listSync()) {
+        final name = entity.path.split(RegExp(r'[/\\]')).last;
+        if (name.startsWith('dubbed_track_') ||
+            name.startsWith('preview_dubbed_') ||
+            name.startsWith('stt_chunks_') ||
+            name.startsWith('vision_frames_') ||
+            name.startsWith('vision_proxy_') ||
+            name.startsWith('pitch_')) {
+          try {
+            await entity.delete(recursive: true);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
   Future<void> cleanupTempCaches() async {
     try {
       final tmpDir = await getTemporaryDirectory();
@@ -352,13 +449,13 @@ class FfmpegService {
       final dubFilter = 'aformat=sample_rates=44100:channel_layouts=stereo,volume=1.45';
       final args = <String>['-y', '-i', '"$sourceVideoPath"', '-i', '"$dubbedAudioPath"'];
 
-      if (hasOriginalAudio && vocalRemovalMode != 'mute_original') {
+      if (hasOriginalAudio && vocalRemovalMode != 'mute_original' && bgmVolume > 0.01) {
         final vol = bgmVolume.clamp(0.0, 1.0).toStringAsFixed(2);
         args.addAll([
           '-filter_complex',
-          '"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,pan=stereo|c0=c0-0.95*c1|c1=c1-0.95*c0,volume=$vol[bg_raw];'
+          '"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,pan=stereo|c0=c0-0.95*c1|c1=c1-0.95*c0,equalizer=f=350:t=q:w=1.2:g=-7,equalizer=f=1200:t=q:w=1.0:g=-11,equalizer=f=2800:t=q:w=1.2:g=-8,volume=$vol[bg_raw];'
               '[1:a]$dubFilter,asplit=2[dub][dub_sc];'
-              '[bg_raw][dub_sc]sidechaincompress=threshold=0.015:ratio=16:attack=10:release=180[bg_ducked];'
+              '[bg_raw][dub_sc]sidechaincompress=threshold=0.010:ratio=20:attack=8:release=220[bg_ducked];'
               '[bg_ducked][dub]amix=inputs=2:duration=first:normalize=0[a_out]"',
           '-map',
           '0:v:0',
@@ -494,19 +591,19 @@ class FfmpegService {
       final dubQuality =
           'aformat=sample_rates=44100:channel_layouts=stereo,dynaudnorm=f=150:g=15:p=0.90:m=6.0,alimiter=limit=0.95,volume=1.50';
       final dubChain = '[$dubIdx:a]$dubQuality[dub_clean]';
-      if (probeInfo.hasAudio && vocalRemovalMode != 'mute_original') {
+      if (probeInfo.hasAudio && vocalRemovalMode != 'mute_original' && bgmVolume > 0.01) {
         final vol = bgmVolume.clamp(0.0, 1.0).toStringAsFixed(2);
         final bgShield = afShield.isNotEmpty ? ',$afShield' : '';
         String bgChain;
         if (vocalRemovalMode == 'acoustic_suppress') {
           bgChain =
-              '[0:a]aformat=sample_rates=44100:channel_layouts=stereo,pan=stereo|c0=c0-0.95*c1|c1=c1-0.95*c0,equalizer=f=300:t=q:w=1.2:g=-5,equalizer=f=1200:t=q:w=1.0:g=-8,equalizer=f=3000:t=q:w=1.2:g=-6$bgShield,volume=$vol[bg_clean]';
+              '[0:a]aformat=sample_rates=44100:channel_layouts=stereo,pan=stereo|c0=c0-0.95*c1|c1=c1-0.95*c0,equalizer=f=350:t=q:w=1.2:g=-7,equalizer=f=1200:t=q:w=1.0:g=-11,equalizer=f=2800:t=q:w=1.2:g=-8$bgShield,volume=$vol[bg_clean]';
         } else {
           bgChain = '[0:a]aformat=sample_rates=44100:channel_layouts=stereo$bgShield,volume=$vol[bg_clean]';
         }
         filterParts.add(
           '$bgChain;${dubChain.replaceAll('[dub_clean]', ',asplit=2[dub_clean][dub_sc]')};'
-          '[bg_clean][dub_sc]sidechaincompress=threshold=0.015:ratio=16:attack=10:release=180[bg_ducked];'
+          '[bg_clean][dub_sc]sidechaincompress=threshold=0.010:ratio=20:attack=8:release=220[bg_ducked];'
           '[bg_ducked][dub_clean]amix=inputs=2:duration=first:normalize=0[a_out]',
         );
       } else {

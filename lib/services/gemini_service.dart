@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../models/translation_model.dart';
@@ -9,11 +10,13 @@ class GeminiTranslationResult {
   final String originalText;
   final String translatedText;
   final List<TimedSegment> segments;
+  final String attributionSource;
 
   const GeminiTranslationResult({
     required this.originalText,
     required this.translatedText,
     required this.segments,
+    this.attributionSource = '',
   });
 
   List<String> get subtitleLines =>
@@ -279,6 +282,9 @@ Use "M" for male speaker and "F" for female speaker.
     required List<String> apiKeys,
     required String sourceLanguage,
     required String targetLanguage,
+    List<({String path, double offsetSec})>? audioChunks,
+    List<({List<String> framePaths, double offsetSec})>? visionKeyframeChunks,
+    bool autoGenderVoice = true,
     void Function(double progress, String status)? onProgress,
   }) async {
     final keys = apiKeys.map((k) => k.trim()).where((k) => k.isNotEmpty).toList();
@@ -293,33 +299,122 @@ Use "M" for male speaker and "F" for female speaker.
       );
     }
 
-    const batchSize = 60;
+    const maxBatchSize = 35;
     final translated = List<TimedSegment>.from(segments);
     final isKhmer = targetLanguage.toLowerCase().contains('khmer') || targetLanguage.toLowerCase() == 'km';
+    final activeAudioChunks = (autoGenderVoice && audioChunks != null && audioChunks.isNotEmpty)
+        ? audioChunks
+        : null;
+    final usedSources = <String>{};
 
-    for (int start = 0; start < segments.length; start += batchSize) {
-      final end = (start + batchSize).clamp(0, segments.length);
+    int start = 0;
+    while (start < segments.length) {
+      int audioIdx = 0;
+      double? nextWindowStart;
+      if (visionKeyframeChunks != null && visionKeyframeChunks.isNotEmpty) {
+        final firstStart = segments[start].start;
+        int kfIdx = 0;
+        for (int c = 0; c < visionKeyframeChunks.length; c++) {
+          if (firstStart >= visionKeyframeChunks[c].offsetSec - 0.05) {
+            kfIdx = c;
+          }
+        }
+        if (kfIdx + 1 < visionKeyframeChunks.length) {
+          nextWindowStart = visionKeyframeChunks[kfIdx + 1].offsetSec;
+        }
+      } else if (activeAudioChunks != null && activeAudioChunks.isNotEmpty) {
+        final firstStart = segments[start].start;
+        for (int c = 0; c < activeAudioChunks.length; c++) {
+          if (firstStart >= activeAudioChunks[c].offsetSec - 0.05) {
+            audioIdx = c;
+          }
+        }
+        if (audioIdx + 1 < activeAudioChunks.length) {
+          nextWindowStart = activeAudioChunks[audioIdx + 1].offsetSec;
+        }
+      }
+
+      int end = start + 1;
+      while (end < segments.length && (end - start) < maxBatchSize) {
+        if (nextWindowStart != null && segments[end].start >= nextWindowStart - 0.05) {
+          break;
+        }
+        end++;
+      }
+
       final batch = segments.sublist(start, end);
+      if (start > 0) {
+        // Gentle pacing between batches prevents TPM/RPM 429 on minute 1+ so Gemini keeps full vision+audio!
+        await Future.delayed(const Duration(milliseconds: 1200));
+      }
       onProgress?.call(
         start / segments.length,
         'Translating segments ${start + 1}–$end of ${segments.length}...',
       );
 
+      String? audioB64;
+      double chunkOffsetSec = 0.0;
+      if (activeAudioChunks != null && activeAudioChunks.isNotEmpty) {
+        final batchStartSec = batch.first.start;
+        var chosen = activeAudioChunks.first;
+        for (final c in activeAudioChunks) {
+          if (batchStartSec >= c.offsetSec - 0.05) {
+            chosen = c;
+          }
+        }
+        final f = File(chosen.path);
+        if (f.existsSync() && await f.length() <= 8 * 1024 * 1024) {
+          audioB64 = base64Encode(await f.readAsBytes());
+          chunkOffsetSec = chosen.offsetSec;
+        }
+      }
+
+      final frameB64s = <String>[];
+      if (autoGenderVoice && visionKeyframeChunks != null && visionKeyframeChunks.isNotEmpty) {
+        final batchStartSec = batch.first.start;
+        var chosenKf = visionKeyframeChunks.first;
+        for (final c in visionKeyframeChunks) {
+          if (batchStartSec >= c.offsetSec - 0.05) {
+            chosenKf = c;
+          }
+        }
+        for (final fp in chosenKf.framePaths.take(6)) {
+          final ff = File(fp);
+          if (ff.existsSync() && await ff.length() <= 200 * 1024) {
+            frameB64s.add(base64Encode(await ff.readAsBytes()));
+          }
+        }
+      }
+      final hasVideoProxy = frameB64s.isNotEmpty;
+
       final payloadItems = batch.map((s) {
-        final maxChars = (s.duration * 20).round().clamp(24, 220);
+        final maxChars = (s.duration * 15).round().clamp(18, 180);
         return {
           'id': s.index,
+          'start': double.parse((s.start - chunkOffsetSec).clamp(0.0, 86400.0).toStringAsFixed(2)),
+          'end': double.parse((s.end - chunkOffsetSec).clamp(0.0, 86400.0).toStringAsFixed(2)),
           'dur': double.parse(s.duration.toStringAsFixed(2)),
           'max_chars': maxChars,
+          'hint_gender': s.gender,
           'text': s.text,
         };
       }).toList();
+
+      final previousContext = start > 0
+          ? translated
+              .sublist((start - 5).clamp(0, start), start)
+              .map((s) => {'id': s.index, 'gender': s.gender, 'translated': s.translatedText})
+              .toList()
+          : const <Map<String, dynamic>>[];
+      final priorMales = start > 0 ? translated.sublist(0, start).where((s) => s.gender == 'M').length : 0;
+      final priorFemales = start > 0 ? translated.sublist(0, start).where((s) => s.gender == 'F').length : 0;
 
       final khmerRules = isKhmer
           ? '''
 - You are an elite Cambodian movie/drama voice-dubbing scriptwriter (អ្នកនិពន្ធ និងបញ្ចូលសំឡេងរឿងភាគខ្មែរអាជីព).
 - Understand the ENTIRE scene and story context across adjacent segments BEFORE translating each line. NEVER translate robotically word-for-word!
 - Express the true dramatic meaning, emotion, and natural flow of spoken Cambodian (ភាសានិយាយខ្មែរធម្មជាតិ គួរឱ្យចង់ស្ដាប់) so viewers immediately understand the plot.
+- Match Khmer gender particles strictly to the speaker: Male ("M") MUST use male particles ("បាទ", "ខ្ញុំ", "បង"); Female ("F") MUST use female particles ("ចាស", "អូន", "នាងខ្ញុំ").
 - Use natural Khmer pronouns and particles fitting the relationship/era (e.g. ខ្ញុំ/ឯង, បង/អូន, លោក/អ្នកនាង, ពុក/ម៉ែ, ព្រះអង្គ/ទូលបង្គំ, មែនហើយ, កុំបារម្ភអី, ហេតុអ្វីបានជា...).
 - AVOID overusing "អ្នក" or stiff "តើអ្នក..." for "you" — in real Cambodian conversation, people say បង/អូន, ឯង, លោក/កញ្ញា, or naturally omit "អ្នក" (e.g. say "ទៅណាហ្នឹង?" instead of "តើអ្នកកំពុងទៅណា?", say "និយាយអីហ្នឹង?" instead of "តើអ្នកនិយាយអ្វី?").
 - Keep phrasing clear and natural so it can be spoken comfortably at normal human pace without rushing (respect max_chars as a soft guide, prioritizing clear meaning).
@@ -328,6 +423,12 @@ Use "M" for male speaker and "F" for female speaker.
 '''
           : '- Translate naturally as fluent spoken drama dialogue, preserving full story meaning and emotion.';
 
+      final genderRule = (audioB64 != null || hasVideoProxy)
+          ? (hasVideoProxy
+              ? '- WATCH the attached scene frames AND LISTEN CAREFULLY to the attached MP3 audio at each segment [start, end] timestamp (also cross-check dialogue pronouns/titles like 哥/兄/他 vs 妹/姐/她/姑娘) to identify whether the actual speaking actor is Male ("M") or Female ("F"). If the frames show a listener reacting while an off-screen actor speaks, prioritize the actual speaking voice. Keep speaker gender consistent with previous_context when the same actor continues speaking. If all speakers in the video are male, label ALL items "M"; if all are female, label ALL items "F". NEVER alternate M/F artificially — only switch gender when a different-gender voice/character clearly speaks. Set "conf" (0.0-1.0) lower (<0.65) if uncertain.'
+              : '- LISTEN CAREFULLY to the attached audio at each segment [start, end] timestamp to identify whether the actual speaking actor is Male ("M") or Female ("F"). Keep speaker gender consistent with previous_context when the same actor continues speaking. If all speakers in the video are male, label ALL items "M"; if all are female, label ALL items "F". NEVER alternate M/F artificially — only switch gender when a different-gender voice clearly speaks. Set "conf" (0.0-1.0) lower (<0.65) if uncertain.')
+          : '- Keep "hint_gender" (measured from the speaker\'s actual vocal pitch) as the primary speaker gender ("M" or "F"), and only change it if dialogue pronouns clearly prove the opposite. Do NOT alternate M/F artificially.';
+
       final prompt = '''
 You are an expert movie & video dubbing translator.
 Source Language: $sourceLanguage
@@ -335,23 +436,41 @@ Target Language: $targetLanguage
 
 Rules:
 $khmerRules
-- Infer speaker gender ("M" or "F") from dialogue context/pronouns if possible.
+$genderRule
 - Return ONLY valid JSON with key "items":
 [
-  {"id": 0, "translated": "...", "gender": "F"}
+  {"id": 0, "translated": "...", "gender": "M", "conf": 0.95}
 ]
-
+${previousContext.isNotEmpty ? '\nPrior cast distribution: M=$priorMales, F=$priorFemales.\nPrevious scene context (preserve speaker continuity):\n${jsonEncode(previousContext)}\n' : ''}
 Input segments:
 ${jsonEncode(payloadItems)}
 ''';
 
+      final parts = <Map<String, dynamic>>[
+        {'text': prompt},
+        for (int fi = 0; fi < frameB64s.length; fi++) ...[
+          {'text': '[Scene Frame at ~${fi * 10}s in this chunk]:'},
+          {
+            'inline_data': {
+              'mime_type': 'image/jpeg',
+              'data': frameB64s[fi],
+            }
+          },
+        ],
+        if (audioB64 != null) ...[
+          {'text': '[MP3 Audio for this chunk]:'},
+          {
+            'inline_data': {
+              'mime_type': 'audio/mp3',
+              'data': audioB64,
+            }
+          },
+        ],
+      ];
+
       final body = jsonEncode({
         'contents': [
-          {
-            'parts': [
-              {'text': prompt}
-            ]
-          }
+          {'parts': parts}
         ],
         'generationConfig': {
           'responseMimeType': 'application/json',
@@ -360,11 +479,51 @@ ${jsonEncode(payloadItems)}
       });
 
       try {
-        final rawJson = await _callWithFailover(
-          keys: keys,
-          requestBody: body,
-          timeoutSec: 30,
-        );
+        String rawJson;
+        String batchSource;
+        try {
+          rawJson = await _callWithFailover(
+            keys: keys,
+            requestBody: body,
+            timeoutSec: hasVideoProxy ? 45 : 30,
+          );
+          batchSource = hasVideoProxy
+              ? 'Gemini Vision+Audio'
+              : (audioB64 != null ? 'Gemini Audio' : 'Gemini Text');
+        } catch (firstErr) {
+          // If frames+audio multimodal call failed (e.g. payload/TPM), retry audio-only Gemini before GTX!
+          if (hasVideoProxy && audioB64 != null) {
+            await Future.delayed(const Duration(milliseconds: 900));
+            final audioOnlyBody = jsonEncode({
+              'contents': [
+                {
+                  'parts': [
+                    {'text': prompt},
+                    {
+                      'inline_data': {
+                        'mime_type': 'audio/mp3',
+                        'data': audioB64,
+                      }
+                    },
+                  ]
+                }
+              ],
+              'generationConfig': {
+                'responseMimeType': 'application/json',
+                'temperature': 0.25,
+              },
+            });
+            rawJson = await _callWithFailover(
+              keys: keys,
+              requestBody: audioOnlyBody,
+              timeoutSec: 35,
+            );
+            batchSource = 'Gemini Audio';
+          } else {
+            rethrow;
+          }
+        }
+        usedSources.add(batchSource);
         final decoded = jsonDecode(rawJson) as Map<String, dynamic>;
         final items = (decoded['items'] as List<dynamic>?) ?? const [];
 
@@ -385,15 +544,23 @@ ${jsonEncode(payloadItems)}
               badIndices.add(i);
             }
             final txt = sanitizeText(rawTxt, pureKhmer: isKhmer);
-            final g = (hit['gender'] as String? ?? seg.gender).toUpperCase() == 'M' ? 'M' : 'F';
+            final conf = (hit['conf'] as num?)?.toDouble() ?? 0.90;
+            final rawG = TimedSegment.normalizeGender(hit['gender'] as String? ?? seg.gender);
+            final g = conf < 0.65 ? TimedSegment.normalizeGender(seg.gender) : rawG;
             translated[i] = seg.copyWith(
               translatedText: txt.isNotEmpty ? txt : seg.text,
               gender: g,
             );
           } else {
-            translated[i] = seg.copyWith(translatedText: seg.text);
+            translated[i] = seg.copyWith(
+              translatedText: seg.text,
+              gender: TimedSegment.normalizeGender(seg.gender),
+            );
           }
         }
+        final batchM = translated.sublist(start, end).where((s) => s.gender == 'M').length;
+        final batchF = (end - start) - batchM;
+        debugPrint('[GeminiGender] batch ${start + 1}..$end offset=${chunkOffsetSec.toStringAsFixed(1)}s frames=${frameB64s.length} audio=${audioB64 != null} -> M=$batchM F=$batchF');
 
         // Auto-repair any segment that had Thai/Lao contamination via Gemini, then strip cleanly
         if (isKhmer && badIndices.isNotEmpty) {
@@ -403,7 +570,9 @@ ${jsonEncode(payloadItems)}
             keys: keys,
           );
         }
-      } catch (_) {
+      } catch (e) {
+        usedSources.add('GTX Fallback');
+        debugPrint('[GeminiGender] FALLBACK TO GTX on batch ${start + 1}..$end: $e');
         // Silent 429/quota safety net: seamlessly switch to fast Keyless GTX (6x parallel) so pipeline never stalls.
         onProgress?.call(
           start / segments.length,
@@ -411,20 +580,23 @@ ${jsonEncode(payloadItems)}
         );
         final gtxRes = await translateSegmentsWithGtx(
           segments: batch,
-          targetLanguageCode: targetLanguage,
+          targetLanguageCode: isKhmer ? 'km' : targetLanguage,
         );
         for (int i = 0; i < gtxRes.segments.length; i++) {
           translated[start + i] = gtxRes.segments[i];
         }
       }
+      start = end;
     }
 
     onProgress?.call(1.0, 'Translation complete (${translated.length} segments).');
 
+    final sourceLabel = usedSources.isEmpty ? 'Gemini' : usedSources.join(' + ');
     return GeminiTranslationResult(
       originalText: translated.map((s) => s.text).join('\n'),
       translatedText: translated.map((s) => s.translatedText).join('\n'),
       segments: translated,
+      attributionSource: sourceLabel,
     );
   }
 

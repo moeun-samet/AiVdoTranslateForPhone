@@ -32,7 +32,7 @@ class AppSettings {
     this.autoGenderVoice = true,
     this.muxSubtitles = false,
     this.voiceSpeed = 1.0,
-    this.bgmVolume = 0.35,
+    this.bgmVolume = 0.0,
     this.fast720pRender = true,
     this.enableSyncVoice = false,
     this.enableBlurMask = false,
@@ -124,8 +124,8 @@ class SettingsService {
       vocalRemovalMode: prefs.getString(_kVocalMode) ?? 'mute_original',
       autoGenderVoice: prefs.getBool(_kAutoGender) ?? true,
       muxSubtitles: prefs.getBool(_kMuxSubs) ?? false,
-      voiceSpeed: prefs.getDouble(_kVoiceSpeed) ?? 1.0,
-      bgmVolume: prefs.getDouble(_kBgmVolume) ?? 0.35,
+      voiceSpeed: 1.0,
+      bgmVolume: 0.0,
       fast720pRender: prefs.getBool(_kFast720p) ?? true,
       enableSyncVoice: prefs.getBool(_kSyncVoice) ?? false,
       enableBlurMask: prefs.getBool(_kEnableBlur) ?? false,
@@ -274,7 +274,7 @@ class SettingsService {
         autoGenderVoice: decoded['autoGender'] as bool? ?? false,
         muxSubtitles: decoded['muxSubs'] as bool? ?? false,
         voiceSpeed: (decoded['voiceSpeed'] as num?)?.toDouble() ?? 1.0,
-        bgmVolume: (decoded['bgmVolume'] as num?)?.toDouble() ?? 0.35,
+        bgmVolume: (decoded['bgmVolume'] as num?)?.toDouble() ?? 0.0,
         enableSyncVoice: decoded['syncVoice'] as bool? ?? false,
       );
       await save(restored);

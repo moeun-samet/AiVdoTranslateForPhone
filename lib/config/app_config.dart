@@ -10,14 +10,14 @@ class AppConfig {
   ];
 
   static const List<String> geminiModels = [
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
     'gemini-2.5-flash-lite',
     'gemini-2.0-flash-lite',
     'gemini-flash-lite-latest',
-    'gemini-2.0-flash',
-    'gemini-2.5-flash',
     'gemini-flash-latest',
-    'gemini-1.5-flash-8b',
     'gemini-1.5-flash',
+    'gemini-1.5-flash-8b',
     'gemini-2.5-pro',
     'gemini-1.5-pro',
     'gemini-pro-latest',

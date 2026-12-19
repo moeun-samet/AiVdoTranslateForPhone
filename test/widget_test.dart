@@ -1,9 +1,13 @@
 import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:ai_video_translat/config/app_config.dart';
 import 'package:ai_video_translat/main.dart';
+import 'package:ai_video_translat/models/translation_model.dart';
+import 'package:ai_video_translat/services/voice_pitch_detector.dart';
 
 void main() {
   testWidgets('Blocks entry with LicenseGateScreen when no active license exists',
@@ -57,5 +61,51 @@ void main() {
     expect(find.text('My Video'), findsOneWidget);
     expect(find.text('Script'), findsOneWidget);
     expect(find.text('Settings'), findsOneWidget);
+  });
+
+  test('VoicePitchDetector YIN separates male harmonics and female voices without octave bias', () {
+    Uint8List synthPcm(double f0Hz, {double harmonic2Amp = 0.0}) {
+      const sampleRate = 16000;
+      const samples = 512;
+      final bd = ByteData(samples * 2);
+      for (int i = 0; i < samples; i++) {
+        final t = i / sampleRate;
+        final val = 0.45 * math.sin(2 * math.pi * f0Hz * t) +
+            harmonic2Amp * math.sin(2 * math.pi * (f0Hz * 2) * t);
+        final intSample = (val.clamp(-1.0, 1.0) * 32767).round();
+        bd.setInt16(i * 2, intSample, Endian.little);
+      }
+      return bd.buffer.asUint8List();
+    }
+
+    final male110 = VoicePitchDetector.estimatePitchHzForTest(synthPcm(110.0));
+    final maleHarmonic = VoicePitchDetector.estimatePitchHzForTest(synthPcm(115.0, harmonic2Amp: 0.35));
+    final female185 = VoicePitchDetector.estimatePitchHzForTest(synthPcm(185.0));
+    final female220 = VoicePitchDetector.estimatePitchHzForTest(synthPcm(220.0));
+
+    expect(male110, isNotNull);
+    expect(VoicePitchDetector.classifyPitchGender(male110!), 'M');
+
+    expect(maleHarmonic, isNotNull);
+    expect(VoicePitchDetector.classifyPitchGender(maleHarmonic!), 'M');
+
+    expect(female185, isNotNull);
+    expect(VoicePitchDetector.classifyPitchGender(female185!), 'F');
+
+    expect(female220, isNotNull);
+    expect(VoicePitchDetector.classifyPitchGender(female220!), 'F');
+  });
+
+  test('TimedSegment.normalizeGender and TtsVoice.forGenderAndLanguage map Male/male/M to Piseth', () {
+    expect(TimedSegment.normalizeGender('Male'), 'M');
+    expect(TimedSegment.normalizeGender('male'), 'M');
+    expect(TimedSegment.normalizeGender('M'), 'M');
+    expect(TimedSegment.normalizeGender('Female'), 'F');
+    expect(TimedSegment.normalizeGender('F'), 'F');
+
+    expect(TtsVoice.forGenderAndLanguage('km', 'Male', TtsVoice.sreymom).id, TtsVoice.piseth.id);
+    expect(TtsVoice.forGenderAndLanguage('km', 'M', TtsVoice.sreymom).id, TtsVoice.piseth.id);
+    expect(TtsVoice.forGenderAndLanguage('km', 'Female', TtsVoice.piseth).id, TtsVoice.sreymom.id);
+    expect(TtsVoice.forGenderAndLanguage('km', 'F', TtsVoice.piseth).id, TtsVoice.sreymom.id);
   });
 }

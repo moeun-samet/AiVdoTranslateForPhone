@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../models/translation_model.dart';
 import '../providers/translation_provider.dart';
 import '../theme/app_theme.dart';
+import '../widgets/liquid_glass.dart';
 
 class ScriptEditorScreen extends StatefulWidget {
   const ScriptEditorScreen({super.key});
@@ -54,15 +55,17 @@ class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
                 decoration: const InputDecoration(labelText: 'Translated Dialogue'),
               ),
               const SizedBox(height: 10),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  const Text('Speaker Gender: ', style: TextStyle(fontSize: 12)),
+                  const Text('Speaker Gender:', style: TextStyle(fontSize: 12)),
                   ChoiceChip(
                     label: const Text('Female'),
                     selected: gender == 'F',
                     onSelected: (_) => setState(() => gender = 'F'),
                   ),
-                  const SizedBox(width: 8),
                   ChoiceChip(
                     label: const Text('Male'),
                     selected: gender == 'M',
@@ -180,7 +183,14 @@ class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
               gradient: AppTheme.brandGradient,
               onTap: (provider.selectedVideo == null || provider.isProcessing)
                   ? null
-                  : provider.startTranslation,
+                  : () async {
+                      await provider.startTranslation();
+                      if (!context.mounted) return;
+                      if (provider.status == AppStateStatus.error &&
+                          (provider.errorMessage ?? '').isNotEmpty) {
+                        showLiquidToast(context, provider.errorMessage!, isError: true);
+                      }
+                    },
             ),
             const SizedBox(width: 8),
             _gridActionButton(
@@ -261,6 +271,33 @@ class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
           ),
           style: const TextStyle(fontSize: 13),
         ),
+        if (provider.result != null && provider.result!.attributionSource.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: provider.result!.attributionSource.contains('GTX')
+                    ? Colors.amber.withValues(alpha: 0.16)
+                    : AppTheme.accentSuccess.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                '♂ ${provider.result!.segments.where((s) => TimedSegment.normalizeGender(s.gender) == 'M').length}  •  '
+                '♀ ${provider.result!.segments.where((s) => TimedSegment.normalizeGender(s.gender) == 'F').length}  •  '
+                '${provider.result!.attributionSource}',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: provider.result!.attributionSource.contains('GTX')
+                      ? Colors.amber.shade300
+                      : AppTheme.accentSuccess,
+                ),
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 10),
 
         // Filter Pills: All | Piseth | Sreymom

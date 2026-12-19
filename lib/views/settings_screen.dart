@@ -562,45 +562,65 @@ class _SettingsScreenState extends State<SettingsScreen> {
             activeTrackColor: AppTheme.primary,
           ),
           const Divider(height: 16),
-          const Text('Active Dubbing Voice', style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: _voiceChoiceTile(
-                  label: '♀ ស្រីមុំ (Sreymom)',
-                  selected: curVoice.id == TtsVoice.sreymom.id,
-                  onTap: () => provider.setVoice(TtsVoice.sreymom),
-                ),
+          if (!(settings.enableSyncVoice as bool) && (settings.autoGenderVoice as bool))
+            LiquidGlassCard(
+              borderRadius: 14,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              tintColor: AppTheme.primary,
+              rimColor: AppTheme.primary,
+              child: Row(
+                children: [
+                  const Icon(Icons.record_voice_over_rounded, size: 17, color: AppTheme.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      provider.tr(
+                        'Active Voices: ♂ Piseth (Male) + ♀ Sreymom (Female)',
+                        'សំឡេងកំពុងប្រើ៖ ♂ ពិសិដ្ឋ (ប្រុស) + ♀ ស្រីមុំ (ស្រី)',
+                      ),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: provider.isDarkMode ? Colors.white : const Color(0xFF0F172A),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _voiceChoiceTile(
-                  label: '♂ ពិសិដ្ឋ (Piseth)',
-                  selected: curVoice.id == TtsVoice.piseth.id,
-                  onTap: () => provider.setVoice(TtsVoice.piseth),
+            )
+          else ...[
+            Text(
+              provider.tr('Active Dubbing Voice', 'ជ្រើសរើសសំឡេងបញ្ចូល (១ សំឡេង)'),
+              style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: _voiceChoiceTile(
+                    label: '♀ ស្រីមុំ (Sreymom)',
+                    selected: curVoice.id == TtsVoice.sreymom.id,
+                    onTap: () => provider.setVoice(TtsVoice.sreymom),
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Text('Speech Speed: ${(settings.voiceSpeed as double).toStringAsFixed(2)}x',
-              style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
-          Slider(
-            value: settings.voiceSpeed as double,
-            min: 0.8,
-            max: 1.4,
-            divisions: 12,
-            onChanged: (v) => provider.updateSettings(settings.copyWith(voiceSpeed: v)),
-          ),
-          Text('Background Audio Volume: ${((settings.bgmVolume as double) * 100).round()}%',
-              style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
-          Slider(
-            value: settings.bgmVolume as double,
-            min: 0.0,
-            max: 1.0,
-            divisions: 20,
-            onChanged: (v) => provider.updateSettings(settings.copyWith(bgmVolume: v)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _voiceChoiceTile(
+                    label: '♂ ពិសិដ្ឋ (Piseth)',
+                    selected: curVoice.id == TtsVoice.piseth.id,
+                    onTap: () => provider.setVoice(TtsVoice.piseth),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 12),
+          Text(
+            provider.tr(
+              'Auto Adaptive Speed & Mute Original Audio enabled by default for clear Khmer dubbing.',
+              'ល្បឿននិយាយបត់បែនស្វ័យប្រវត្តិ និងបិទសំឡេងដើមដោយស្វ័យប្រវត្តិ ដើម្បីឱ្យស្ដាប់ច្បាស់។',
+            ),
+            style: const TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
           ),
         ],
       ),

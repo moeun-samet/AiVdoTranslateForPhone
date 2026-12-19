@@ -108,7 +108,7 @@ class TtsVoice {
   ];
 
   static TtsVoice forGenderAndLanguage(String langCode, String gender, TtsVoice fallback) {
-    final g = gender.toUpperCase();
+    final g = TimedSegment.normalizeGender(gender);
     if (langCode == 'km') {
       return g == 'M' ? piseth : sreymom;
     }
@@ -126,6 +126,11 @@ class TtsVoice {
 }
 
 class TimedSegment {
+  /// Normalizes 'M'/'m'/'Male'/'male' -> 'M', everything else -> 'F'.
+  static String normalizeGender(String? raw) {
+    final g = (raw ?? '').trim().toUpperCase();
+    return g.startsWith('M') ? 'M' : 'F';
+  }
   final int index;
   final double start;
   final double end;

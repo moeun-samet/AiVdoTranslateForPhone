@@ -523,7 +523,8 @@ class _HomeScreenState extends State<HomeScreen> {
             InkWell(
               onTap: () async {
                 await provider.startTranslation();
-                if (context.mounted && provider.status == AppStateStatus.completed) {
+                if (!context.mounted) return;
+                if (provider.status == AppStateStatus.completed) {
                   showLiquidToast(
                     context,
                     provider.tr(
@@ -532,6 +533,9 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     isSuccess: true,
                   );
+                } else if (provider.status == AppStateStatus.error &&
+                    (provider.errorMessage ?? '').isNotEmpty) {
+                  showLiquidToast(context, provider.errorMessage!, isError: true);
                 }
               },
               borderRadius: BorderRadius.circular(18),

@@ -1,0 +1,15 @@
+export 'models/character_profile.dart';
+export 'models/character_registry.dart';
+export 'models/dialogue_segment.dart';
+export 'models/dubbing_failure.dart';
+export 'services/api_key_provider.dart';
+export 'services/dubbing_audio_engine_adapter.dart';
+export 'services/dubbing_export_service.dart';
+export 'services/ffmpeg_local_service.dart';
+export 'services/gemini_attribution_service.dart';
+export 'services/gemini_multimodal_attribution_service.dart';
+export 'services/groq_transcription_service.dart';
+export 'services/khmer_tts_service.dart';
+export 'services/on_device_dubbing_audio_engine_adapter.dart';
+export 'services/speaker_lock_engine.dart';
+export 'ui/dubbing_review_screen.dart';
