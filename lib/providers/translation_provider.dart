@@ -608,8 +608,8 @@ class TranslationProvider extends ChangeNotifier {
           segments: translatedResult.segments,
           defaultVoice: _selectedVoice,
           targetLangCode: _targetLanguage.code,
-          autoGenderVoice: false,
-          speechRate: _settings.enableSyncVoice ? '+15%' : '+10%',
+          autoGenderVoice: !_settings.enableSyncVoice && _settings.autoGenderVoice,
+          speechRate: _settings.enableSyncVoice ? '+5%' : '+0%',
           isCancelled: () => _cancelled,
           onProgress: (p, msg) {
             _statusMessage = msg;

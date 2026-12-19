@@ -536,6 +536,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
           const Divider(height: 20),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            secondary: const Icon(Icons.wc_rounded, color: AppTheme.primary),
+            title: Text(
+              provider.tr('Auto Gender Voice (♂ Piseth / ♀ Sreymom)', 'បំបែកភេទស្វ័យប្រវត្តិ (♂ ពិសិដ្ឋ / ♀ ស្រីមុំ)'),
+              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              (settings.enableSyncVoice as bool)
+                  ? provider.tr(
+                      'Sync Voice ON: uses 1 pure voice for speed & clarity',
+                      'Sync Voice បើក៖ ប្រើ ១ សំឡេងសុទ្ធ ដើម្បីល្បឿនលឿន និងច្បាស់',
+                    )
+                  : provider.tr(
+                      'API Key mode: male -> Piseth, female -> Sreymom',
+                      'ប្រើ API Key៖ តួប្រុស→ពិសិដ្ឋ, តួស្រី→ស្រីមុំ',
+                    ),
+              style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+            ),
+            value: !(settings.enableSyncVoice as bool) && (settings.autoGenderVoice as bool),
+            onChanged: (provider.isProcessing || (settings.enableSyncVoice as bool))
+                ? null
+                : (v) => provider.updateSettings(settings.copyWith(autoGenderVoice: v)),
+            activeTrackColor: AppTheme.primary,
+          ),
+          const Divider(height: 16),
           const Text('Active Dubbing Voice', style: TextStyle(fontSize: 12, color: AppTheme.textSecondary)),
           const SizedBox(height: 8),
           Row(
@@ -802,7 +828,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
               children: [
                 Expanded(
                   child: OutlinedButton(
-                    onPressed: () => setState(() => _showChangeKeyInput = true),
+                    onPressed: () async {
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: Text(provider.tr('Change License Key?', 'ប្តូរកូនសោអាជ្ញាប័ណ្ណ?')),
+                          content: Text(provider.tr(
+                            'Are you sure you want to enter a new license key?',
+                            'តើអ្នកប្រាកដជាចង់បញ្ចូលកូនសោអាជ្ញាប័ណ្ណថ្មីមែនទេ?',
+                          )),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: Text(provider.tr('Cancel', 'បោះបង់')),
+                            ),
+                            ElevatedButton(
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: Text(provider.tr('Continue', 'បន្ត')),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (ok == true && mounted) {
+                        setState(() => _showChangeKeyInput = true);
+                      }
+                    },
                     child: Text(provider.tr('Change Key', 'ប្តូរ Key')),
                   ),
                 ),
@@ -814,25 +864,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       side: BorderSide(color: AppTheme.accentError.withValues(alpha: 0.55)),
                     ),
                     onPressed: () async {
+                      bool confirmed = false;
                       final ok = await showDialog<bool>(
                         context: context,
-                        builder: (ctx) => AlertDialog(
-                          title: Text(provider.tr('Delete License Key?', 'លុបកូនសោអាជ្ញាប័ណ្ណ?')),
-                          content: Text(provider.tr(
-                            'This will remove the active license key from this device.',
-                            'សកម្មភាពនេះនឹងលុបកូនសោអាជ្ញាប័ណ្ណចេញពីទូរស័ព្ទនេះ។',
-                          )),
-                          actions: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(ctx, false),
-                              child: Text(provider.tr('Cancel', 'បោះបង់')),
+                        builder: (ctx) => StatefulBuilder(
+                          builder: (ctx, setDialogState) => AlertDialog(
+                            title: Text(provider.tr('Delete License Key?', 'លុបកូនសោអាជ្ញាប័ណ្ណ?')),
+                            content: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(provider.tr(
+                                  'This will remove your active license key from this device.',
+                                  'សកម្មភាពនេះនឹងលុបកូនសោអាជ្ញាប័ណ្ណចេញពីទូរស័ព្ទនេះ។',
+                                )),
+                                const SizedBox(height: 10),
+                                CheckboxListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  value: confirmed,
+                                  onChanged: (v) => setDialogState(() => confirmed = v ?? false),
+                                  title: Text(
+                                    provider.tr('Yes, I confirm deleting this key', 'បាទ/ចាស ខ្ញុំយល់ព្រមលុប Key នេះ'),
+                                    style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                                  ),
+                                ),
+                              ],
                             ),
-                            ElevatedButton(
-                              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentError),
-                              onPressed: () => Navigator.pop(ctx, true),
-                              child: Text(provider.tr('Delete', 'លុប')),
-                            ),
-                          ],
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(ctx, false),
+                                child: Text(provider.tr('Cancel', 'បោះបង់')),
+                              ),
+                              ElevatedButton(
+                                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentError),
+                                onPressed: confirmed ? () => Navigator.pop(ctx, true) : null,
+                                child: Text(provider.tr('Delete', 'លុប')),
+                              ),
+                            ],
+                          ),
                         ),
                       );
                       if (ok == true) {
