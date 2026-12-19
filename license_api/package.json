@@ -1,0 +1,10 @@
+{
+  "name": "ai-video-translator-license-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Vercel Serverless API to protect Neon DB & License Master Key for AI Video Translator (Phone).",
+  "type": "module",
+  "dependencies": {
+    "@neondatabase/serverless": "^0.10.4"
+  }
+}
