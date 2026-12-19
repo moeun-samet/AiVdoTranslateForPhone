@@ -123,19 +123,15 @@ void main() {
       'models/gemini-live-2.5-flash-preview',
     ];
 
-    final mmPool = GeminiService.rankModelsForPool(rawModels, isMultimodal: true);
-    expect(mmPool.first, 'gemini-2.5-flash');
-    expect(mmPool, contains('gemini-2.0-flash'));
-    expect(mmPool, contains('gemini-2.5-pro'));
-    expect(mmPool, contains('gemini-3-flash-preview'));
-    expect(mmPool, isNot(contains('gemma-3-27b-it')));
-    expect(mmPool, isNot(contains('text-embedding-004')));
-    expect(mmPool, isNot(contains('gemini-live-2.5-flash-preview')));
-
-    final freePool = GeminiService.rankModelsForPool(rawModels, isMultimodal: false);
-    expect(freePool.first, 'gemini-2.5-flash-lite');
-    expect(freePool, contains('gemma-3-27b-it'));
-    expect(freePool.indexOf('gemma-3-27b-it') < freePool.indexOf('gemini-2.5-flash'), isTrue);
+    final singleVoicePool = GeminiService.rankModelsForPool(rawModels, isMultimodal: false);
+    expect(singleVoicePool.first, 'gemini-2.5-flash-lite');
+    expect(singleVoicePool, contains('gemini-2.5-flash'));
+    expect(singleVoicePool, contains('gemini-2.0-flash'));
+    expect(singleVoicePool, contains('gemma-3-27b-it'));
+    expect(singleVoicePool, contains('gemini-3-flash-preview'));
+    expect(singleVoicePool, isNot(contains('text-embedding-004')));
+    expect(singleVoicePool, isNot(contains('gemini-live-2.5-flash-preview')));
+    expect(singleVoicePool.indexOf('gemini-2.5-flash-lite') < singleVoicePool.indexOf('gemini-2.5-flash'), isTrue);
   });
 
   test('LicensingService.parseAndVerifyKeySignature validates format and rejects tampering', () {

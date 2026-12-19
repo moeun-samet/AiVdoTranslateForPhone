@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../features/dubbing/dubbing.dart';
 import '../models/translation_model.dart';
 import '../services/export_service.dart';
 import '../services/ffmpeg_service.dart';
@@ -14,7 +13,6 @@ import '../services/licensing_service.dart';
 import '../services/local_whisper_service.dart';
 import '../services/settings_service.dart';
 import '../services/tts_service.dart';
-import '../services/voice_pitch_detector.dart';
 
 enum AppStateStatus { idle, processing, completed, error }
 
@@ -575,21 +573,11 @@ class TranslationProvider extends ChangeNotifier {
           throw Exception('No spoken dialogue detected in this video.');
         }
 
-        // Acoustic vocal pitch detection (F0) on extracted WAV chunks:
-        // API Key mode + Auto Gender ON -> classify each line M/F by real voice pitch
-        // Sync Voice mode (or Auto Gender OFF) -> use 1 pure selected voice gender
+        // Lightweight single-voice mode: always lock every segment to the user's selected pure voice
         final selectedGenderCode = TimedSegment.normalizeGender(_selectedVoice.gender);
-        if (!useKeylessSyncVoice && _settings.autoGenderVoice && chunks.isNotEmpty) {
-          sttSegments = await VoicePitchDetector.detectGendersForSegments(
-            segments: sttSegments,
-            chunks: chunks,
-            fallbackGender: selectedGenderCode,
-          );
-        } else {
-          sttSegments = sttSegments
-              .map((s) => s.copyWith(gender: selectedGenderCode))
-              .toList();
-        }
+        sttSegments = sttSegments
+            .map((s) => s.copyWith(gender: selectedGenderCode))
+            .toList();
 
         _steps[1] = _steps[1].copyWith(status: TranslationStepStatus.completed, progress: 1.0);
         _overallProgress = 0.45;
@@ -613,59 +601,29 @@ class TranslationProvider extends ChangeNotifier {
           },
         );
       } else {
-        List<({List<String> framePaths, double offsetSec})> visionKeyframes = const [];
-        if (_settings.autoGenderVoice) {
-          try {
-            visionKeyframes = await _ffmpegService.extractVisionKeyframes(
-              videoPath: _selectedVideo!.path,
-              totalDurationSec: probe.durationSec,
-              chunkOffsets: chunks.map((c) => c.offsetSec).toList(),
-              onProgress: (p, msg) {
-                _statusMessage = msg;
-                _steps[2] = _steps[2].copyWith(progress: 0.05 + p * 0.10);
-                _overallProgress = 0.45 + p * 0.03;
-                notifyListeners();
-              },
-            );
-          } catch (_) {
-            visionKeyframes = const [];
-          }
-        }
-        try {
-          translatedResult = await _geminiService.translateSegments(
-            segments: sttSegments,
-            apiKeys: geminiKeys,
-            sourceLanguage: _sourceLanguage.name,
-            targetLanguage: _targetLanguage.name,
-            audioChunks: _settings.autoGenderVoice ? chunks : null,
-            visionKeyframeChunks: visionKeyframes,
-            autoGenderVoice: _settings.autoGenderVoice,
-            onProgress: (p, msg) {
-              _statusMessage = msg;
-              _steps[2] = _steps[2].copyWith(progress: 0.15 + p * 0.85);
-              _overallProgress = 0.48 + p * 0.22;
-              notifyListeners();
-            },
-          );
-        } finally {
-          for (final vc in visionKeyframes) {
-            for (final fp in vc.framePaths) {
-              try {
-                final f = File(fp);
-                if (f.existsSync()) await f.delete();
-              } catch (_) {}
-            }
-          }
-        }
+        translatedResult = await _geminiService.translateSegments(
+          segments: sttSegments,
+          apiKeys: geminiKeys,
+          sourceLanguage: _sourceLanguage.name,
+          targetLanguage: _targetLanguage.name,
+          autoGenderVoice: false,
+          onProgress: (p, msg) {
+            _statusMessage = msg;
+            _steps[2] = _steps[2].copyWith(progress: p);
+            _overallProgress = 0.45 + p * 0.25;
+            notifyListeners();
+          },
+        );
       }
       if (_cancelled) return;
-      final stabilizedSegments = (!useKeylessSyncVoice && _settings.autoGenderVoice)
-          ? _stabilizeSegmentGenders(translatedResult.segments, pitchSegments: sttSegments)
-          : translatedResult.segments;
+      final selectedGenderCode = TimedSegment.normalizeGender(_selectedVoice.gender);
+      final singleVoiceSegments = translatedResult.segments
+          .map((s) => s.copyWith(gender: selectedGenderCode))
+          .toList();
       _result = GeminiTranslationResult(
         originalText: translatedResult.originalText,
         translatedText: translatedResult.translatedText,
-        segments: stabilizedSegments,
+        segments: singleVoiceSegments,
         attributionSource: translatedResult.attributionSource,
       );
       _steps[2] = _steps[2].copyWith(status: TranslationStepStatus.completed, progress: 1.0);
@@ -681,8 +639,8 @@ class TranslationProvider extends ChangeNotifier {
           segments: _result!.segments,
           defaultVoice: _selectedVoice,
           targetLangCode: _targetLanguage.code,
-          autoGenderVoice: !_settings.enableSyncVoice && _settings.autoGenderVoice,
-          speechRate: _settings.enableSyncVoice ? '+8%' : '+10%',
+          autoGenderVoice: false,
+          speechRate: '+12%',
           isCancelled: () => _cancelled,
           onProgress: (p, msg) {
             _statusMessage = msg;
@@ -951,70 +909,6 @@ class TranslationProvider extends ChangeNotifier {
             : 'Preparing timed SRT subtitles',
       ),
     ];
-  }
-
-  /// Uses [CharacterRegistry], [SpeakerLockEngine], and acoustic YIN pitch consensus
-  /// to prevent sudden speaker/gender drift or isolated short-line flickers.
-  List<TimedSegment> _stabilizeSegmentGenders(
-    List<TimedSegment> segments, {
-    List<TimedSegment>? pitchSegments,
-  }) {
-    if (segments.isEmpty) return segments;
-    final pitchByIdx = <int, String>{
-      if (pitchSegments != null)
-        for (final p in pitchSegments) p.index: TimedSegment.normalizeGender(p.gender),
-    };
-
-    final registry = CharacterRegistry();
-    const lockEngine = SpeakerLockEngine(confidenceThreshold: 0.70, maxMergePauseMs: -1);
-
-    final dubSegments = <DialogueSegment>[];
-    for (int i = 0; i < segments.length; i++) {
-      final s = segments[i];
-      var gUpper = TimedSegment.normalizeGender(s.gender);
-      final pitchG = pitchByIdx[s.index];
-
-      // Consensus flicker guard: if a short (<1.2s) line disagrees with YIN pitch AND
-      // both immediate neighbors agree with YIN pitch (gap < 0.6s), smooth out the flicker.
-      if (s.duration < 1.2 && pitchG != null && pitchG != gUpper && i > 0 && i + 1 < segments.length) {
-        final prev = segments[i - 1];
-        final next = segments[i + 1];
-        final prevG = TimedSegment.normalizeGender(prev.gender);
-        final nextG = TimedSegment.normalizeGender(next.gender);
-        if (prevG == pitchG &&
-            nextG == pitchG &&
-            (s.start - prev.end) < 0.6 &&
-            (next.start - s.end) < 0.6) {
-          gUpper = pitchG;
-        }
-      }
-
-      final isMale = gUpper == 'M';
-      final charId = isMale ? 'C_MALE' : 'C_FEMALE';
-      dubSegments.add(
-        DialogueSegment(
-          id: 'seg_${s.index}',
-          startMs: (s.start * 1000).round(),
-          endMs: (s.end * 1000).round(),
-          speakerLabel: charId,
-          characterId: charId,
-          gender: isMale ? CharacterGender.male : CharacterGender.female,
-          sourceText: s.text,
-          translatedKhmerText: s.translatedText,
-          confidence: (pitchG == null || pitchG == gUpper) ? 0.92 : 0.78,
-        ),
-      );
-    }
-
-    final stabilized = lockEngine.stabilize(segments: dubSegments, registry: registry);
-    final byId = <String, DialogueSegment>{for (final d in stabilized) d.id: d};
-
-    return segments.map((s) {
-      final hit = byId['seg_${s.index}'];
-      if (hit == null) return s;
-      final g = hit.gender == CharacterGender.male ? 'M' : 'F';
-      return s.copyWith(gender: g);
-    }).toList();
   }
 
   void reset() {

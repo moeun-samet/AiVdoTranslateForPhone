@@ -309,35 +309,36 @@ class FfmpegService {
       }
     }
 
-    // Pre-compute non-overlapping start/duration/tempo for every segment across the entire video
+    // Studio lip-sync timeline (zero cut-off words + no early/late drift):
+    // 1. Strip Edge-TTS leading silence (~0.14s) before atempo so speech starts strictly at seg.start (never late).
+    // 2. Keep tight 40ms breathing gap so voice snaps back to seg.start on every pause.
+    // 3. Speed-fit with atempo (up to 2.0x during catch-up) and NEVER chop trailing syllables with atrim.
     final placed = <({double startSec, double slotDur, double tempo})>[];
     double prevActualEnd = 0.0;
     for (int i = 0; i < validSegs.length; i++) {
       final seg = validSegs[i];
       final rawDur = allRawDurations[i];
-      // Edge-TTS MP3s carry ~0.12s leading + ~0.13s trailing silence; subtract both so atempo stays natural and unhurried
-      final effectiveDur = rawDur > 0.25 ? (rawDur - 0.25).clamp(0.15, rawDur) : rawDur;
+      final spokenDur = rawDur > 0.14 ? (rawDur - 0.14).clamp(0.15, rawDur) : rawDur;
 
-      // Never start before the previous sentence finishes + 120ms clean breathing gap
-      final minStart = prevActualEnd > 0 ? prevActualEnd + 0.12 : 0.0;
+      final minStart = prevActualEnd > 0 ? prevActualEnd + 0.04 : 0.0;
       final guaranteedStart = math.max(seg.start, minStart);
+      final isCatchingUp = guaranteedStart > seg.start + 0.22;
 
       final nextSegStart = (i + 1 < validSegs.length)
           ? validSegs[i + 1].start
           : seg.end + 1.0;
-      final naturalEnd = math.max(seg.end, nextSegStart - 0.12);
-      final targetSlot = (naturalEnd - guaranteedStart).clamp(0.45, 3600.0);
+      final naturalEnd = math.max(seg.end, nextSegStart - 0.04);
+      final targetSlot = (naturalEnd - guaranteedStart).clamp(0.35, 3600.0);
 
-      double tempo = voiceSpeed.clamp(0.85, 1.25);
+      double tempo = voiceSpeed.clamp(0.90, 1.25);
       double playedDur = targetSlot;
-      if (effectiveDur > 0.1) {
-        final needed = (effectiveDur / targetSlot) * voiceSpeed;
-        if (needed > 1.02) {
-          tempo = needed.clamp(1.0, 1.85);
+      if (spokenDur > 0.1) {
+        final needed = (spokenDur / targetSlot) * voiceSpeed;
+        if (needed > 1.01) {
+          final maxTempo = isCatchingUp ? 2.00 : 1.85;
+          tempo = needed.clamp(1.0, maxTempo);
         }
-        // Finish the full spoken sentence without chopping words off mid-clause
-        final neededDur = effectiveDur / tempo;
-        playedDur = math.max(0.25, math.min(neededDur, targetSlot + 0.65));
+        playedDur = math.max(0.20, spokenDur / tempo);
       }
 
       prevActualEnd = guaranteedStart + playedDur;
@@ -369,13 +370,12 @@ class FfmpegService {
 
         final delayMs = (slot.startSec * 1000).round();
         final tempoFilter = _buildAtempoChain(slot.tempo);
-        // Always strip Edge-TTS leading silence so speech starts crisply on slot
-        const leadTrim = 'silenceremove=start_periods=1:start_duration=0.01:start_threshold=-50dB,';
-        final fadeStart = (slot.slotDur - 0.025).clamp(0.0, slot.slotDur).toStringAsFixed(3);
-        final slotTrim = 'atrim=0:${slot.slotDur.toStringAsFixed(3)},afade=t=out:st=$fadeStart:d=0.025,';
+        // Strip only leading Edge-TTS silence so voice starts strictly on the actor's mouth,
+        // then time-stretch with zero atrim chopping so every final Khmer syllable rings out 100%.
+        const leadTrim = 'silenceremove=start_periods=1:start_duration=0.01:start_threshold=-52dB,';
         filters.write(
-          '[$i:a]aformat=sample_rates=24000:channel_layouts=mono,$leadTrim$tempoFilter,$slotTrim'
-          'adelay=$delayMs[a$i];',
+          '[$i:a]aformat=sample_rates=24000:channel_layouts=mono,$leadTrim$tempoFilter,'
+          'afade=t=in:d=0.01,adelay=$delayMs[a$i];',
         );
         mixPads.write('[a$i]');
       }

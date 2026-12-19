@@ -7,7 +7,7 @@ class GroqService {
   static const _endpoint = 'https://api.groq.com/openai/v1/audio/transcriptions';
 
   static final RegExp _hallucinationRe = RegExp(
-    r'(subtitles by|amara\.org|thank you for watching|please subscribe|ប្រែសម្រួលដោយ|អរគុណសម្រាប់ការទស្សនា)',
+    r'(subtitles by|amara\.org|thank you for watching|please subscribe|\[music\]|\(music\)|♪|♫|字幕|优优独播|剧场|订阅|ប្រែសម្រួលដោយ|អរគុណសម្រាប់ការទស្សនា)',
     caseSensitive: false,
   );
 
@@ -90,6 +90,8 @@ class GroqService {
           req.fields['response_format'] = 'verbose_json';
           req.fields['temperature'] = '0.0';
           req.fields['timestamp_granularities[]'] = 'segment';
+          // Also request exact word-level timestamps so start/end snap to the actor's real first/last spoken word
+          req.files.add(http.MultipartFile.fromString('timestamp_granularities[]', 'word'));
 
           final langCode = _normalizeLangCode(sourceLanguage);
           if (langCode != null) {
@@ -104,9 +106,13 @@ class GroqService {
           if (streamed.statusCode == 200) {
             final data = jsonDecode(respBody) as Map<String, dynamic>;
             final rawSegs = (data['segments'] as List<dynamic>?) ?? const [];
+            final rawWords = (data['words'] as List<dynamic>?) ?? const [];
             if (rawSegs.isEmpty) {
+              if (rawWords.isNotEmpty) {
+                return _groupWordsIntoSegments(rawWords, offsetSec);
+              }
               final fullText = (data['text'] as String? ?? '').trim();
-              if (fullText.isEmpty) return const [];
+              if (fullText.isEmpty || _hallucinationRe.hasMatch(fullText)) return const [];
               return [
                 TimedSegment(
                   index: 0,
@@ -117,18 +123,54 @@ class GroqService {
                 ),
               ];
             }
-            return rawSegs.asMap().entries.map((e) {
-              final m = e.value as Map<String, dynamic>;
-              final start = ((m['start'] as num?)?.toDouble() ?? 0.0) + offsetSec;
-              final end = ((m['end'] as num?)?.toDouble() ?? (start + 1.5)) + offsetSec;
-              return TimedSegment(
-                index: e.key,
+
+            final out = <TimedSegment>[];
+            for (final raw in rawSegs) {
+              final m = raw as Map<String, dynamic>;
+              final text = (m['text'] as String? ?? '').trim();
+              if (text.isEmpty || _hallucinationRe.hasMatch(text)) continue;
+
+              // Filter out silent / BGM / phantom hallucinations where NO character is actually speaking
+              final noSpeechProb = (m['no_speech_prob'] as num?)?.toDouble() ?? 0.0;
+              final avgLogProb = (m['avg_logprob'] as num?)?.toDouble() ?? 0.0;
+              final compressionRatio = (m['compression_ratio'] as num?)?.toDouble() ?? 1.0;
+              if (noSpeechProb >= 0.72) continue;
+              if (avgLogProb < -1.25 && noSpeechProb >= 0.45) continue;
+              if (compressionRatio > 2.4) continue;
+
+              var start = ((m['start'] as num?)?.toDouble() ?? 0.0) + offsetSec;
+              var end = ((m['end'] as num?)?.toDouble() ?? (start + 1.5)) + offsetSec;
+
+              // Snap segment start/end to exact spoken word boundaries so voice NEVER plays
+              // during leading silence/music before the character opens their mouth.
+              if (rawWords.isNotEmpty) {
+                double? firstW;
+                double? lastW;
+                for (final rw in rawWords) {
+                  final wm = rw as Map<String, dynamic>;
+                  final ws = ((wm['start'] as num?)?.toDouble() ?? 0.0) + offsetSec;
+                  final we = ((wm['end'] as num?)?.toDouble() ?? ws) + offsetSec;
+                  if (ws >= start - 0.15 && ws <= end + 0.15) {
+                    firstW ??= ws;
+                    lastW = we;
+                  }
+                }
+                if (firstW != null && lastW != null && lastW > firstW) {
+                  start = firstW;
+                  end = lastW;
+                }
+              }
+
+              if (end <= start) end = start + 0.35;
+              out.add(TimedSegment(
+                index: out.length,
                 start: start,
                 end: end,
-                text: (m['text'] as String? ?? '').trim(),
+                text: text,
                 translatedText: '',
-              );
-            }).toList();
+              ));
+            }
+            return out;
           }
 
           lastErr = 'HTTP ${streamed.statusCode}: $respBody';
@@ -145,6 +187,41 @@ class GroqService {
     }
 
     throw Exception('Groq Whisper failed: $lastErr');
+  }
+
+  List<TimedSegment> _groupWordsIntoSegments(List<dynamic> rawWords, double offsetSec) {
+    final segs = <TimedSegment>[];
+    final buf = StringBuffer();
+    double? segStart;
+    double segEnd = offsetSec;
+
+    for (final rw in rawWords) {
+      final wm = rw as Map<String, dynamic>;
+      final w = (wm['word'] as String? ?? '').trim();
+      if (w.isEmpty) continue;
+      final ws = ((wm['start'] as num?)?.toDouble() ?? 0.0) + offsetSec;
+      final we = ((wm['end'] as num?)?.toDouble() ?? ws) + offsetSec;
+
+      if (segStart != null && (ws - segEnd) >= 0.45 && buf.isNotEmpty) {
+        final t = buf.toString().trim();
+        if (t.isNotEmpty && !_hallucinationRe.hasMatch(t)) {
+          segs.add(TimedSegment(index: segs.length, start: segStart, end: segEnd, text: t, translatedText: ''));
+        }
+        buf.clear();
+        segStart = null;
+      }
+      segStart ??= ws;
+      if (buf.isNotEmpty) buf.write(' ');
+      buf.write(w);
+      segEnd = we;
+    }
+    if (segStart != null && buf.isNotEmpty) {
+      final t = buf.toString().trim();
+      if (t.isNotEmpty && !_hallucinationRe.hasMatch(t)) {
+        segs.add(TimedSegment(index: segs.length, start: segStart, end: segEnd, text: t, translatedText: ''));
+      }
+    }
+    return segs;
   }
 
   String? _normalizeLangCode(String code) {

@@ -29,7 +29,7 @@ class AppSettings {
     this.groqApiKeys = const [],
     this.antiCopyrightStyle = 'ultra_shield_pro',
     this.vocalRemovalMode = 'mute_original',
-    this.autoGenderVoice = true,
+    this.autoGenderVoice = false,
     this.muxSubtitles = false,
     this.voiceSpeed = 1.0,
     this.bgmVolume = 0.0,

@@ -537,84 +537,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
           const Divider(height: 20),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.wc_rounded, color: AppTheme.primary),
-            title: Text(
-              provider.tr('Auto Gender Voice (♂ Piseth / ♀ Sreymom)', 'បំបែកភេទស្វ័យប្រវត្តិ (♂ ពិសិដ្ឋ / ♀ ស្រីមុំ)'),
-              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
-            ),
-            subtitle: Text(
-              (settings.enableSyncVoice as bool)
-                  ? provider.tr(
-                      'Sync Voice ON: uses 1 pure voice for speed & clarity',
-                      'Sync Voice បើក៖ ប្រើ ១ សំឡេងសុទ្ធ ដើម្បីល្បឿនលឿន និងច្បាស់',
-                    )
-                  : provider.tr(
-                      'API Key mode: male -> Piseth, female -> Sreymom',
-                      'ប្រើ API Key៖ តួប្រុស→ពិសិដ្ឋ, តួស្រី→ស្រីមុំ',
-                    ),
-              style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
-            ),
-            value: !(settings.enableSyncVoice as bool) && (settings.autoGenderVoice as bool),
-            onChanged: (provider.isProcessing || (settings.enableSyncVoice as bool))
-                ? null
-                : (v) => provider.updateSettings(settings.copyWith(autoGenderVoice: v)),
-            activeTrackColor: AppTheme.primary,
+          Text(
+            provider.tr('Active Dubbing Voice', 'ជ្រើសរើសសំឡេងបញ្ចូល (១ សំឡេង)'),
+            style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
           ),
-          const Divider(height: 16),
-          if (!(settings.enableSyncVoice as bool) && (settings.autoGenderVoice as bool))
-            LiquidGlassCard(
-              borderRadius: 14,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              tintColor: AppTheme.primary,
-              rimColor: AppTheme.primary,
-              child: Row(
-                children: [
-                  const Icon(Icons.record_voice_over_rounded, size: 17, color: AppTheme.primary),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      provider.tr(
-                        'Active Voices: ♂ Piseth (Male) + ♀ Sreymom (Female)',
-                        'សំឡេងកំពុងប្រើ៖ ♂ ពិសិដ្ឋ (ប្រុស) + ♀ ស្រីមុំ (ស្រី)',
-                      ),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: provider.isDarkMode ? Colors.white : const Color(0xFF0F172A),
-                      ),
-                    ),
-                  ),
-                ],
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _voiceChoiceTile(
+                  label: '♀ ស្រីមុំ (Sreymom)',
+                  selected: curVoice.id == TtsVoice.sreymom.id,
+                  onTap: () => provider.setVoice(TtsVoice.sreymom),
+                ),
               ),
-            )
-          else ...[
-            Text(
-              provider.tr('Active Dubbing Voice', 'ជ្រើសរើសសំឡេងបញ្ចូល (១ សំឡេង)'),
-              style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: _voiceChoiceTile(
-                    label: '♀ ស្រីមុំ (Sreymom)',
-                    selected: curVoice.id == TtsVoice.sreymom.id,
-                    onTap: () => provider.setVoice(TtsVoice.sreymom),
-                  ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _voiceChoiceTile(
+                  label: '♂ ពិសិដ្ឋ (Piseth)',
+                  selected: curVoice.id == TtsVoice.piseth.id,
+                  onTap: () => provider.setVoice(TtsVoice.piseth),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _voiceChoiceTile(
-                    label: '♂ ពិសិដ្ឋ (Piseth)',
-                    selected: curVoice.id == TtsVoice.piseth.id,
-                    onTap: () => provider.setVoice(TtsVoice.piseth),
-                  ),
-                ),
-              ],
-            ),
-          ],
+              ),
+            ],
+          ),
           const SizedBox(height: 12),
           Text(
             provider.tr(

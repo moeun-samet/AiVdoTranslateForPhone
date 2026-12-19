@@ -398,7 +398,7 @@ Use "M" for male speaker and "F" for female speaker.
     required String targetLanguage,
     List<({String path, double offsetSec})>? audioChunks,
     List<({List<String> framePaths, double offsetSec})>? visionKeyframeChunks,
-    bool autoGenderVoice = true,
+    bool autoGenderVoice = false,
     void Function(double progress, String status)? onProgress,
   }) async {
     final keys = apiKeys.map((k) => k.trim()).where((k) => k.isNotEmpty).toList();
@@ -502,7 +502,7 @@ Use "M" for male speaker and "F" for female speaker.
       final hasVideoProxy = frameB64s.isNotEmpty;
 
       final payloadItems = batch.map((s) {
-        final maxChars = (s.duration * 15).round().clamp(18, 180);
+        final maxChars = (s.duration * 12).round().clamp(12, 150);
         return {
           'id': s.index,
           'start': double.parse((s.start - chunkOffsetSec).clamp(0.0, 86400.0).toStringAsFixed(2)),
@@ -531,7 +531,8 @@ Use "M" for male speaker and "F" for female speaker.
 - Match Khmer gender particles strictly to the speaker: Male ("M") MUST use male particles ("បាទ", "ខ្ញុំ", "បង"); Female ("F") MUST use female particles ("ចាស", "អូន", "នាងខ្ញុំ").
 - Use natural Khmer pronouns and particles fitting the relationship/era (e.g. ខ្ញុំ/ឯង, បង/អូន, លោក/អ្នកនាង, ពុក/ម៉ែ, ព្រះអង្គ/ទូលបង្គំ, មែនហើយ, កុំបារម្ភអី, ហេតុអ្វីបានជា...).
 - AVOID overusing "អ្នក" or stiff "តើអ្នក..." for "you" — in real Cambodian conversation, people say បង/អូន, ឯង, លោក/កញ្ញា, or naturally omit "អ្នក" (e.g. say "ទៅណាហ្នឹង?" instead of "តើអ្នកកំពុងទៅណា?", say "និយាយអីហ្នឹង?" instead of "តើអ្នកនិយាយអ្វី?").
-- Keep phrasing clear and natural so it can be spoken comfortably at normal human pace without rushing (respect max_chars as a soft guide, prioritizing clear meaning).
+- STRICT LIP-SYNC LENGTH: Each line's spoken Khmer MUST fit inside its [start, end] duration (`dur` seconds) — stay within `max_chars` whenever possible using concise, punchy, natural spoken Cambodian so the actor's voice starts & finishes ON TIME with the mouth without rushing or lagging behind.
+- Match Khmer phrasing naturally to the speaker & scene: do NOT waste extra filler words on short shots (e.g., for a 1.0s shot say "ឈប់!" or "ទៅ!" instead of a long sentence).
 - ABSOLUTELY ZERO THAI CHARACTERS OR WORDS ALLOWED (ហាមប្រើអក្សរថៃ និងពាក្យថៃដាច់ខាត! NO Unicode U+0E00-U+0E7F, NEVER write ศิษย์, ขนม, ท่าน, ช่วย, ตัดสิน, ษ — use 100% pure Khmer U+1780-U+17FF like សិស្ស, នំចំណី).
 - Keep output 100% pure Khmer script (no stray Thai/Lao/Chinese words; no ZWSP characters).
 '''
@@ -824,18 +825,16 @@ ${jsonEncode(toFix)}
     return out.replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
-  /// Injects light `thinkingConfig`:
-  /// - `thinkingBudget: 512` for `gemini-2.5-flash` (better Audio+Vision M/F reasoning while still fast).
-  /// - `thinkingBudget: 0` for `gemini-2.5-flash-lite` (maximum speed for text-only/lite).
+  /// Disables thinking overhead (`thinkingBudget: 0`) for `gemini-2.5-flash*` models
+  /// for maximum translation speed & quota efficiency in pure single-voice mode.
   /// Leaves 2.0/1.5/Gemma/Pro untouched to avoid HTTP 400.
   static String _bodyForModel(String model, String requestBody) {
     final lower = model.toLowerCase();
     if (!lower.contains('2.5-flash')) return requestBody;
-    final budget = lower.contains('lite') ? 0 : 512;
     try {
       final decoded = jsonDecode(requestBody) as Map<String, dynamic>;
       final genCfg = (decoded['generationConfig'] as Map<String, dynamic>?) ?? <String, dynamic>{};
-      genCfg['thinkingConfig'] = {'thinkingBudget': budget};
+      genCfg['thinkingConfig'] = {'thinkingBudget': 0};
       decoded['generationConfig'] = genCfg;
       return jsonEncode(decoded);
     } catch (_) {
