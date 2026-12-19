@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../models/translation_model.dart';
+import 'error_log_service.dart';
 
 class GeminiTranslationResult {
   final String originalText;
@@ -413,7 +414,7 @@ Use "M" for male speaker and "F" for female speaker.
       );
     }
 
-    final maxBatchSize = autoGenderVoice ? 60 : 100;
+    final maxBatchSize = autoGenderVoice ? 60 : 45;
     final translated = List<TimedSegment>.from(segments);
     final isKhmer = targetLanguage.toLowerCase().contains('khmer') || targetLanguage.toLowerCase() == 'km';
     final activeAudioChunks = (autoGenderVoice && audioChunks != null && audioChunks.isNotEmpty)
@@ -687,9 +688,29 @@ ${jsonEncode(payloadItems)}
             keys: keys,
           );
         }
+        // Guarantee ZERO missing or untranslated (non-Khmer) lines in the batch
+        if (isKhmer) {
+          final missingIndices = <int>[];
+          for (int i = start; i < end; i++) {
+            final t = translated[i].translatedText.trim();
+            if (t.isEmpty || !RegExp(r'[\u1780-\u17FF]').hasMatch(t)) {
+              missingIndices.add(i);
+            }
+          }
+          if (missingIndices.isNotEmpty) {
+            await Future.wait(missingIndices.map((idx) async {
+              final fixed = await gtxTranslateSingle(translated[idx].text, targetLangCode: 'km');
+              final cleaned = sanitizeText(fixed, pureKhmer: true);
+              if (cleaned.isNotEmpty && RegExp(r'[\u1780-\u17FF]').hasMatch(cleaned)) {
+                translated[idx] = translated[idx].copyWith(translatedText: cleaned);
+              }
+            }));
+          }
+        }
       } catch (e) {
         usedSources.add('GTX Fallback');
         debugPrint('[GeminiGender] FALLBACK TO GTX on batch ${start + 1}..$end: $e');
+        ErrorLogService.instance.record('Gemini', 'Batch ${start + 1}..$end fallback to GTX: $e');
         // Silent 429/quota safety net: seamlessly switch to fast Keyless GTX (6x parallel) so pipeline never stalls.
         onProgress?.call(
           start / segments.length,
@@ -806,20 +827,26 @@ ${jsonEncode(toFix)}
     return null;
   }
 
-  /// Strips ZWSP, malformed punctuation, and (when pureKhmer) maps/removes all Thai/Lao Unicode chars.
+  /// Strips ZWSP, malformed punctuation, and (when pureKhmer) removes ALL non-Khmer
+  /// scripts (Thai/Lao/CJK/Odia/symbols like `†`, `ଆ`) so Edge-TTS always speaks cleanly.
   static String sanitizeText(String input, {bool pureKhmer = false}) {
     var out = input
         .replaceAll('\u200b', '')
         .replaceAll('?។', '?')
         .replaceAll('!។', '!');
 
-    if (pureKhmer && _thaiOrLaoPattern.hasMatch(out)) {
-      final sb = StringBuffer();
-      for (int i = 0; i < out.length; i++) {
-        final ch = out[i];
-        sb.write(_thaiToKhmerMap[ch] ?? ch);
+    if (pureKhmer) {
+      if (_thaiOrLaoPattern.hasMatch(out)) {
+        final sb = StringBuffer();
+        for (int i = 0; i < out.length; i++) {
+          final ch = out[i];
+          sb.write(_thaiToKhmerMap[ch] ?? ch);
+        }
+        out = sb.toString().replaceAll(_thaiOrLaoPattern, '');
       }
-      out = sb.toString().replaceAll(_thaiOrLaoPattern, '');
+      // Remove any stray CJK, Odia, Devanagari, Cyrillic, or corrupt Unicode symbols (e.g. `回去...`, `†`, `ଆ`)
+      out = out.replaceAll(RegExp(r'[^\u1780-\u17FF\u19E0-\u19FF0-9\s.,!?()\x27":;\-]'), '');
+      out = out.replaceAll(RegExp(r'^\s*[-–—:,;]+\s*'), '');
     }
 
     return out.replaceAll(RegExp(r'\s+'), ' ').trim();

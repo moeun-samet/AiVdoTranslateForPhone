@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'providers/translation_provider.dart';
+import 'services/error_log_service.dart';
 import 'theme/app_theme.dart';
 import 'views/home_screen.dart';
 import 'views/license_gate_screen.dart';
@@ -8,6 +10,14 @@ import 'widgets/liquid_glass.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  FlutterError.onError = (details) {
+    ErrorLogService.instance.record('Flutter', details.exceptionAsString());
+    FlutterError.presentError(details);
+  };
+  PlatformDispatcher.instance.onError = (error, _) {
+    ErrorLogService.instance.record('Async', error);
+    return false;
+  };
   // Cap decoded image cache to 32MB so low-RAM phones stay smooth & avoid OOM
   PaintingBinding.instance.imageCache.maximumSizeBytes = 32 << 20;
   PaintingBinding.instance.imageCache.maximumSize = 80;

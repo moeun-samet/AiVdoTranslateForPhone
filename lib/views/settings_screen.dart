@@ -7,6 +7,7 @@ import '../models/translation_model.dart';
 import '../providers/translation_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/developer_contact_card.dart';
+import '../widgets/error_logs_card.dart';
 import '../widgets/language_selector_card.dart';
 import '../widgets/liquid_glass.dart';
 
@@ -909,8 +910,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ],
       ),
     ),
-    const SizedBox(height: 14),
-    DeveloperContactCard(isKhmer: provider.uiLang == 'km'),
+        const SizedBox(height: 14),
+        DeveloperContactCard(isKhmer: provider.uiLang == 'km'),
+        const SizedBox(height: 14),
+        RecentErrorLogsCard(isKhmer: provider.uiLang == 'km'),
       ],
     );
   }

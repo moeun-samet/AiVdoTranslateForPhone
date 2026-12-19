@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/translation_model.dart';
+import '../services/error_log_service.dart';
 import '../services/export_service.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/gemini_service.dart';
@@ -65,6 +66,7 @@ class TranslationProvider extends ChangeNotifier {
 
   AppSettings _settings = const AppSettings();
   LicenseStatus _licenseStatus = const LicenseStatus(isValid: false, message: 'Checking...');
+  Timer? _expiryWatchdog;
   String _deviceId = 'DEV-LOADING';
   bool _initialized = false;
 
@@ -158,6 +160,7 @@ class TranslationProvider extends ChangeNotifier {
     // Unlock UI immediately when local license is valid (<100ms startup);
     // load MyVideos & cloud backup asynchronously in background so low-RAM phones never hang on splash.
     if (_licenseStatus.isValid) {
+      _syncExpiryWatchdog();
       _initialized = true;
       notifyListeners();
       unawaited(loadMyVideos());
@@ -197,6 +200,7 @@ class TranslationProvider extends ChangeNotifier {
       } catch (_) {}
     }
 
+    _syncExpiryWatchdog();
     _initialized = true;
     notifyListeners();
   }
@@ -263,6 +267,7 @@ class TranslationProvider extends ChangeNotifier {
   Future<LicenseStatus> activateLicenseKey(String key) async {
     final res = await _licensingService.verifyAndBindKey(key);
     _licenseStatus = await _licensingService.checkLicenseStatus();
+    _syncExpiryWatchdog();
     notifyListeners();
     if (_licenseStatus.isValid) {
       final hwid = await _licensingService.getMachineHwid();
@@ -272,9 +277,62 @@ class TranslationProvider extends ChangeNotifier {
   }
 
   Future<void> clearLicense() async {
+    _expiryWatchdog?.cancel();
+    _expiryWatchdog = null;
     await _licensingService.clearLicense();
     _licenseStatus = await _licensingService.checkLicenseStatus();
     notifyListeners();
+  }
+
+  /// Watches active non-Lifetime licenses every 1s so the exact second a key expires,
+  /// it clears local state, cancels any running job, and immediately jumps to LicenseGateScreen.
+  void _syncExpiryWatchdog() {
+    _expiryWatchdog?.cancel();
+    _expiryWatchdog = null;
+
+    if (!_licenseStatus.isValid ||
+        _licenseStatus.durCode == 'LIFE' ||
+        _licenseStatus.expiresAt == null) {
+      return;
+    }
+
+    final expiresAt = _licenseStatus.expiresAt!;
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    if (nowSec >= expiresAt) {
+      unawaited(_handleLicenseExpired());
+      return;
+    }
+
+    _expiryWatchdog = Timer.periodic(const Duration(seconds: 1), (_) {
+      final t = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      if (t >= expiresAt) {
+        unawaited(_handleLicenseExpired());
+      }
+    });
+  }
+
+  Future<void> _handleLicenseExpired() async {
+    _expiryWatchdog?.cancel();
+    _expiryWatchdog = null;
+    if (!_licenseStatus.isValid) return;
+
+    _cancelled = true;
+    try {
+      await _ffmpegService.cancelAll();
+    } catch (_) {}
+    await _licensingService.clearLicense();
+    _licenseStatus = const LicenseStatus(
+      isValid: false,
+      message: 'Key បានផុតកំណត់ប្រើប្រាស់ហើយ! សូមបញ្ចូល Key ថ្មី។',
+    );
+    _status = AppStateStatus.idle;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _expiryWatchdog?.cancel();
+    super.dispose();
   }
 
   Future<void> selectVideo(VideoFileDetails video) async {
@@ -692,6 +750,7 @@ class TranslationProvider extends ChangeNotifier {
       notifyListeners();
     } catch (e) {
       debugPrint('[PipelineError] $e');
+      ErrorLogService.instance.record('Pipeline', e);
       if (_cancelled) return;
       _status = AppStateStatus.error;
       _errorMessage = e.toString().replaceAll('Exception: ', '');

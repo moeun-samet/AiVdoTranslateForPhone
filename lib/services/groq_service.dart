@@ -134,9 +134,9 @@ class GroqService {
               final noSpeechProb = (m['no_speech_prob'] as num?)?.toDouble() ?? 0.0;
               final avgLogProb = (m['avg_logprob'] as num?)?.toDouble() ?? 0.0;
               final compressionRatio = (m['compression_ratio'] as num?)?.toDouble() ?? 1.0;
-              if (noSpeechProb >= 0.72) continue;
-              if (avgLogProb < -1.25 && noSpeechProb >= 0.45) continue;
-              if (compressionRatio > 2.4) continue;
+              if (noSpeechProb >= 0.85) continue;
+              if (avgLogProb < -1.35 && noSpeechProb >= 0.55) continue;
+              if (compressionRatio > 2.6) continue;
 
               var start = ((m['start'] as num?)?.toDouble() ?? 0.0) + offsetSec;
               var end = ((m['end'] as num?)?.toDouble() ?? (start + 1.5)) + offsetSec;

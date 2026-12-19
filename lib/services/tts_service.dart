@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/translation_model.dart';
+import 'error_log_service.dart';
 
 class TtsSynthesisResult {
   final String voiceId;
@@ -339,16 +340,17 @@ class TtsService {
     int completed = 0;
     int okCount = 0;
     int nextIndex = 0;
+    final failedIndices = <int>[];
 
     final httpClient = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
-      ..maxConnectionsPerHost = 12
+      ..maxConnectionsPerHost = 6
       ..userAgent =
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0';
 
-    // Network I/O bound (not CPU bound), so a sliding pool of 12 workers
-    // keeps Microsoft Edge-TTS saturated without batch-barrier stalls.
-    const concurrency = 12;
+    // Sliding pool of 6 workers avoids Edge-TTS concurrent WebSocket throttling/drops
+    // while still staying much faster than the old chunk-barrier loop.
+    const concurrency = 6;
 
     Future<void> worker() async {
       while (true) {
@@ -374,6 +376,7 @@ class TtsService {
         if (await outFile.exists() && await outFile.length() > 700) {
           results[idx] = seg.copyWith(audioPath: outPath);
           okCount++;
+          completed++;
         } else {
           final audioBytes = await _synthesizeSingleWithRetry(
             text: text,
@@ -385,9 +388,11 @@ class TtsService {
             await outFile.writeAsBytes(audioBytes, flush: false);
             results[idx] = seg.copyWith(audioPath: outPath);
             okCount++;
+            completed++;
+          } else {
+            failedIndices.add(idx);
           }
         }
-        completed++;
         onProgress?.call(
           completed / segments.length,
           'Synthesizing voice $completed/${segments.length} (${voice.name})...',
@@ -400,6 +405,41 @@ class TtsService {
       await Future.wait(List.generate(workerCount, (_) => worker()));
     } finally {
       httpClient.close(force: true);
+    }
+
+    // Second-pass serial recovery: retry any dropped lines one-by-one with a fresh client
+    // so Microsoft Edge-TTS rate-limit hiccups turn into ~0 missing/silent lines!
+    if (failedIndices.isNotEmpty && isCancelled?.call() != true) {
+      for (final idx in failedIndices) {
+        if (isCancelled?.call() == true) break;
+        final seg = segments[idx];
+        final text = seg.translatedText.trim().isNotEmpty ? seg.translatedText.trim() : seg.text.trim();
+        final voice = autoGenderVoice
+            ? TtsVoice.forGenderAndLanguage(targetLangCode, seg.gender, defaultVoice)
+            : defaultVoice;
+        final hash = sha1.convert(utf8.encode('${voice.id}:$speechRate:$text')).toString().substring(0, 16);
+        final outPath = '${ttsDir.path}/seg_tts_$hash.mp3';
+        final outFile = File(outPath);
+
+        await Future.delayed(const Duration(milliseconds: 300));
+        final audioBytes = await _synthesizeSingleWithRetry(
+          text: text,
+          voiceId: voice.id,
+          rate: speechRate,
+        );
+        if (audioBytes != null && audioBytes.length > 300) {
+          await outFile.writeAsBytes(audioBytes, flush: false);
+          results[idx] = seg.copyWith(audioPath: outPath);
+          okCount++;
+        } else {
+          ErrorLogService.instance.record('Edge-TTS', 'Failed segment #${seg.index}: $text');
+        }
+        completed++;
+        onProgress?.call(
+          completed / segments.length,
+          'Synthesizing voice $completed/${segments.length} (${voice.name})...',
+        );
+      }
     }
 
     return TtsSynthesisResult(
