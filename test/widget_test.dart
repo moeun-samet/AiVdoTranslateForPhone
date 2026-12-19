@@ -8,6 +8,7 @@ import 'package:ai_video_translat/config/app_config.dart';
 import 'package:ai_video_translat/main.dart';
 import 'package:ai_video_translat/models/translation_model.dart';
 import 'package:ai_video_translat/services/gemini_service.dart';
+import 'package:ai_video_translat/services/licensing_service.dart';
 import 'package:ai_video_translat/services/voice_pitch_detector.dart';
 
 void main() {
@@ -135,5 +136,23 @@ void main() {
     expect(freePool.first, 'gemini-2.5-flash-lite');
     expect(freePool, contains('gemma-3-27b-it'));
     expect(freePool.indexOf('gemma-3-27b-it') < freePool.indexOf('gemini-2.5-flash'), isTrue);
+  });
+
+  test('LicensingService.parseAndVerifyKeySignature validates format and rejects tampering', () {
+    const durCode = '30D';
+    const sec = 30 * 86400;
+    const nonce = 'A1B2C3';
+    final sig = LicensingService.computeKeySignature(durCode, sec, nonce);
+    final validKey = 'PHN-$durCode-$nonce-${sec.toRadixString(16).toUpperCase()}-$sig';
+
+    final ok = LicensingService.parseAndVerifyKeySignature(validKey);
+    expect(ok.valid, isTrue);
+    expect(ok.durCode, durCode);
+    expect(ok.sec, sec);
+
+    expect(LicensingService.parseAndVerifyKeySignature('ACT-30D-A1B2-1234-ABCDEF123456').valid, isFalse);
+    expect(LicensingService.parseAndVerifyKeySignature('PHN-30D-A1B2C3--1-$sig').valid, isFalse);
+    expect(LicensingService.parseAndVerifyKeySignature('PHN-30D-A1B2C3-${sec.toRadixString(16)}-000000000000').valid, isFalse);
+    expect(LicensingService.parseAndVerifyKeySignature('PHN-BAD!@#-A1B2-10-$sig').valid, isFalse);
   });
 }

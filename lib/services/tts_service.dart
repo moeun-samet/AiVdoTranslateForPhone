@@ -338,14 +338,24 @@ class TtsService {
     final results = List<TimedSegment>.from(segments);
     int completed = 0;
     int okCount = 0;
+    int nextIndex = 0;
 
-    const concurrency = 8;
-    for (int i = 0; i < segments.length; i += concurrency) {
-      if (isCancelled?.call() == true) break;
-      final end = (i + concurrency).clamp(0, segments.length);
-      final futures = <Future<void>>[];
+    final httpClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..maxConnectionsPerHost = 12
+      ..userAgent =
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0';
 
-      for (int idx = i; idx < end; idx++) {
+    // Network I/O bound (not CPU bound), so a sliding pool of 12 workers
+    // keeps Microsoft Edge-TTS saturated without batch-barrier stalls.
+    const concurrency = 12;
+
+    Future<void> worker() async {
+      while (true) {
+        if (isCancelled?.call() == true) break;
+        final idx = nextIndex++;
+        if (idx >= segments.length) break;
+
         final seg = segments[idx];
         final text = seg.translatedText.trim().isNotEmpty ? seg.translatedText.trim() : seg.text.trim();
         if (text.isEmpty) {
@@ -357,34 +367,39 @@ class TtsService {
             ? TtsVoice.forGenderAndLanguage(targetLangCode, seg.gender, defaultVoice)
             : defaultVoice;
 
-        futures.add(() async {
-          final hash = sha1.convert(utf8.encode('${voice.id}:$speechRate:$text')).toString().substring(0, 16);
-          final outPath = '${ttsDir.path}/seg_tts_$hash.mp3';
-          final outFile = File(outPath);
+        final hash = sha1.convert(utf8.encode('${voice.id}:$speechRate:$text')).toString().substring(0, 16);
+        final outPath = '${ttsDir.path}/seg_tts_$hash.mp3';
+        final outFile = File(outPath);
 
-          if (await outFile.exists() && await outFile.length() > 700) {
+        if (await outFile.exists() && await outFile.length() > 700) {
+          results[idx] = seg.copyWith(audioPath: outPath);
+          okCount++;
+        } else {
+          final audioBytes = await _synthesizeSingleWithRetry(
+            text: text,
+            voiceId: voice.id,
+            rate: speechRate,
+            sharedClient: httpClient,
+          );
+          if (audioBytes != null && audioBytes.length > 300) {
+            await outFile.writeAsBytes(audioBytes, flush: false);
             results[idx] = seg.copyWith(audioPath: outPath);
             okCount++;
-          } else {
-            final audioBytes = await _synthesizeSingleWithRetry(
-              text: text,
-              voiceId: voice.id,
-              rate: speechRate,
-            );
-            if (audioBytes != null && audioBytes.length > 300) {
-              await outFile.writeAsBytes(audioBytes, flush: true);
-              results[idx] = seg.copyWith(audioPath: outPath);
-              okCount++;
-            }
           }
-          completed++;
-          onProgress?.call(
-            completed / segments.length,
-            'Synthesizing voice $completed/${segments.length} (${voice.name})...',
-          );
-        }());
+        }
+        completed++;
+        onProgress?.call(
+          completed / segments.length,
+          'Synthesizing voice $completed/${segments.length} (${voice.name})...',
+        );
       }
-      await Future.wait(futures);
+    }
+
+    try {
+      final workerCount = segments.length < concurrency ? segments.length : concurrency;
+      await Future.wait(List.generate(workerCount, (_) => worker()));
+    } finally {
+      httpClient.close(force: true);
     }
 
     return TtsSynthesisResult(
@@ -408,16 +423,22 @@ class TtsService {
     required String text,
     required String voiceId,
     String rate = '+12%',
+    HttpClient? sharedClient,
   }) async {
     for (int attempt = 0; attempt < 4; attempt++) {
       try {
         final useText = (attempt >= 2 && !text.endsWith('។') && !text.endsWith('?') && !text.endsWith('!'))
             ? '$text\u200b។'
             : text;
-        final bytes = await _edgeStreamBytes(text: useText, voiceId: voiceId, rate: rate);
+        final bytes = await _edgeStreamBytes(
+          text: useText,
+          voiceId: voiceId,
+          rate: rate,
+          sharedClient: sharedClient,
+        );
         if (bytes.isNotEmpty) return bytes;
       } catch (_) {}
-      await Future.delayed(Duration(milliseconds: 200 * (attempt + 1)));
+      await Future.delayed(Duration(milliseconds: 180 * (attempt + 1)));
     }
     return null;
   }
@@ -435,12 +456,14 @@ class TtsService {
     return '$d $m $day ${now.year} $hh:$mm:$ss GMT+0000 (Coordinated Universal Time)';
   }
 
-  Future<WebSocket> _connectEdgeWebSocket(String url) async {
+  Future<WebSocket> _connectEdgeWebSocket(String url, {HttpClient? sharedClient}) async {
     final httpsUrl = url.replaceFirst('wss://', 'https://');
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10)
-      ..userAgent =
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0';
+    final ownsClient = sharedClient == null;
+    final client = sharedClient ??
+        (HttpClient()
+          ..connectionTimeout = const Duration(seconds: 10)
+          ..userAgent =
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0');
 
     final rng = Random.secure();
     final keyBytes = List<int>.generate(16, (_) => rng.nextInt(256));
@@ -467,7 +490,7 @@ class TtsService {
           clockSkewSeconds = (serverDt.millisecondsSinceEpoch / 1000.0) - localSec;
         } catch (_) {}
       }
-      client.close(force: true);
+      if (ownsClient) client.close(force: true);
       throw WebSocketException('HTTP status code: ${resp.statusCode}');
     }
     final socket = await resp.detachSocket();
@@ -478,6 +501,7 @@ class TtsService {
     required String text,
     required String voiceId,
     String rate = '+12%',
+    HttpClient? sharedClient,
   }) async {
     final reqId = _generateRequestId();
     final gec = generateSecMsGec();
@@ -485,7 +509,7 @@ class TtsService {
         '$_wssBase?TrustedClientToken=$_trustedClientToken&ConnectionId=$reqId'
         '&Sec-MS-GEC=$gec&Sec-MS-GEC-Version=$_secMsGecVersion';
 
-    final ws = await _connectEdgeWebSocket(url);
+    final ws = await _connectEdgeWebSocket(url, sharedClient: sharedClient);
 
     final audioBuffer = BytesBuilder(copy: false);
     final completer = Completer<Uint8List>();
@@ -526,7 +550,7 @@ class TtsService {
     final configMsg = 'X-Timestamp:$ts\r\n'
         'Content-Type:application/json; charset=utf-8\r\n'
         'Path:speech.config\r\n\r\n'
-        '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"},'
+        '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},'
         '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n';
     ws.add(configMsg);
 

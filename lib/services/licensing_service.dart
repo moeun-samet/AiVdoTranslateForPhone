@@ -98,6 +98,18 @@ class LicensingService {
     return hmacSha256.convert(utf8.encode(payload)).toString().substring(0, 12).toUpperCase();
   }
 
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  static final RegExp _validDurCodeRe = RegExp(r'^[A-Z0-9]{2,8}$');
+  static final RegExp _validHexRe = RegExp(r'^[A-F0-9]+$');
+
   static ({bool valid, String durCode, int sec, String error}) parseAndVerifyKeySignature(String keyStr) {
     final parts = keyStr.trim().toUpperCase().split('-');
     if (parts.isNotEmpty && parts[0] == 'ACT') {
@@ -113,12 +125,20 @@ class LicensingService {
       final nonce = parts[2];
       final secHex = parts[3];
       final sig = parts[4];
+      if (!_validDurCodeRe.hasMatch(durCode) ||
+          nonce.isEmpty ||
+          nonce.length > 16 ||
+          !_validHexRe.hasMatch(secHex) ||
+          sig.length != 12 ||
+          !_validHexRe.hasMatch(sig)) {
+        return (valid: false, durCode: '', sec: 0, error: 'ទម្រង់ Phone Key មិនត្រឹមត្រូវ! (Invalid PHN Format)');
+      }
       final sec = int.tryParse(secHex, radix: 16);
-      if (sec == null) {
+      if (sec == null || sec < 0) {
         return (valid: false, durCode: '', sec: 0, error: 'ទម្រង់កូដរយៈពេលមិនត្រឹមត្រូវ! (Invalid Duration Format)');
       }
       final expected = computeKeySignature(durCode, sec, nonce);
-      if (sig == expected) {
+      if (_constantTimeEquals(sig, expected)) {
         return (valid: true, durCode: durCode, sec: sec, error: '');
       }
     }
@@ -210,11 +230,13 @@ class LicensingService {
       final escHwid = _escapeSql(currentHwid);
       const tbl = AppConfig.phoneNeonLicenseTable;
       final rows = await _queryNeonHttp(
-        'SELECT bound_hwid, activated_at, expires_at, is_revoked FROM $tbl WHERE key = $escKey',
+        'SELECT bound_hwid, activated_at, expires_at, is_revoked, dur_code, duration_seconds FROM $tbl WHERE key = $escKey',
       );
 
       int activatedAt = now;
       int expiresAt;
+      String effectiveDurCode = parsed.durCode;
+      int effectiveSec = parsed.sec;
 
       if (rows.isNotEmpty) {
         final r = rows.first;
@@ -222,6 +244,14 @@ class LicensingService {
         final actAt = _toInt(r['activated_at']);
         final expAt = _toInt(r['expires_at']);
         final isRevoked = _toBool(r['is_revoked']);
+        final dbDurCode = (r['dur_code'] as String?)?.trim().toUpperCase();
+        final dbSec = _toInt(r['duration_seconds']);
+        if (dbDurCode != null && dbDurCode.isNotEmpty) {
+          effectiveDurCode = dbDurCode;
+        }
+        if (dbSec != null && dbSec >= 0) {
+          effectiveSec = dbSec;
+        }
 
         if (isRevoked) {
           return const LicenseStatus(
@@ -236,7 +266,7 @@ class LicensingService {
           );
         }
         if (boundHwid != null && boundHwid == currentHwid) {
-          if (parsed.durCode != 'LIFE' && parsed.sec > 0 && expAt != null && expAt < now) {
+          if (effectiveDurCode != 'LIFE' && effectiveSec > 0 && expAt != null && expAt < now) {
             try {
               await _queryNeonHttp('DELETE FROM $tbl WHERE key = $escKey');
             } catch (_) {}
@@ -246,24 +276,34 @@ class LicensingService {
             );
           }
           activatedAt = actAt ?? now;
-          expiresAt = expAt ?? (now + parsed.sec);
+          expiresAt = expAt ?? (now + effectiveSec);
         } else {
-          expiresAt = (parsed.durCode == 'LIFE' || parsed.sec == 0)
+          expiresAt = (effectiveDurCode == 'LIFE' || effectiveSec == 0)
               ? now + (100 * 365 * 86400)
-              : now + parsed.sec;
-          await _queryNeonHttp(
+              : now + effectiveSec;
+          final updated = await _queryNeonHttp(
             'UPDATE $tbl SET bound_hwid = $escHwid, activated_at = $now, expires_at = $expiresAt '
-            'WHERE key = $escKey AND (bound_hwid IS NULL OR bound_hwid = $escHwid)',
+            'WHERE key = $escKey AND COALESCE(is_revoked, FALSE) = FALSE '
+            'AND (bound_hwid IS NULL OR bound_hwid = $escHwid) '
+            'RETURNING bound_hwid, activated_at, expires_at',
           );
+          if (updated.isEmpty) {
+            return const LicenseStatus(
+              isValid: false,
+              message: 'Key នេះត្រូវបានប្រើប្រាស់លើទូរស័ព្ទផ្សេងរួចហើយ ឬត្រូវបានផ្អាក!',
+            );
+          }
+          activatedAt = _toInt(updated.first['activated_at']) ?? now;
+          expiresAt = _toInt(updated.first['expires_at']) ?? expiresAt;
         }
       } else {
-        expiresAt = (parsed.durCode == 'LIFE' || parsed.sec == 0)
+        expiresAt = (effectiveDurCode == 'LIFE' || effectiveSec == 0)
             ? now + (100 * 365 * 86400)
-            : now + parsed.sec;
-        final escDur = _escapeSql(parsed.durCode);
+            : now + effectiveSec;
+        final escDur = _escapeSql(effectiveDurCode);
         await _queryNeonHttp(
           'INSERT INTO $tbl (key, dur_code, duration_seconds, bound_hwid, activated_at, expires_at) '
-          'VALUES ($escKey, $escDur, ${parsed.sec}, $escHwid, $now, $expiresAt)',
+          'VALUES ($escKey, $escDur, $effectiveSec, $escHwid, $now, $expiresAt)',
         );
       }
 
@@ -275,8 +315,8 @@ class LicensingService {
 
       final licenseData = {
         'key': keyStr,
-        'dur_code': parsed.durCode,
-        'duration_seconds': parsed.sec,
+        'dur_code': effectiveDurCode,
+        'duration_seconds': effectiveSec,
         'activated_at': activatedAt,
         'expires_at': expiresAt,
         'bound_hwid': currentHwid,
@@ -290,7 +330,7 @@ class LicensingService {
         isValid: true,
         message: 'សកម្មភាព Activate ជោគជ័យ! ចងភ្ជាប់ទូរស័ព្ទនេះរួចរាល់។',
         key: keyStr,
-        durCode: parsed.durCode,
+        durCode: effectiveDurCode,
         activatedAt: activatedAt,
         expiresAt: expiresAt,
         remainingSeconds: max(0, expiresAt - now),
@@ -330,7 +370,7 @@ class LicensingService {
       final expectedSig = Hmac(sha256, utf8.encode(AppConfig.phoneLicenseMasterKey))
           .convert(utf8.encode(hwidSigPayload))
           .toString();
-      if (sig != expectedSig) {
+      if (!_constantTimeEquals(sig, expectedSig)) {
         return const LicenseStatus(isValid: false, message: 'Corrupted license signature');
       }
 
@@ -448,7 +488,7 @@ class LicensingService {
     final parts = raw.split(':');
     if (parts.length != 2) return false;
     final lastTs = int.tryParse(parts[0]);
-    if (lastTs == null || parts[1] != _signClock(hwid, lastTs)) {
+    if (lastTs == null || !_constantTimeEquals(parts[1], _signClock(hwid, lastTs))) {
       return false;
     }
     // Reject > 5 minutes backward clock rollback.

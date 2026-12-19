@@ -413,7 +413,7 @@ Use "M" for male speaker and "F" for female speaker.
       );
     }
 
-    const maxBatchSize = 60;
+    final maxBatchSize = autoGenderVoice ? 60 : 100;
     final translated = List<TimedSegment>.from(segments);
     final isKhmer = targetLanguage.toLowerCase().contains('khmer') || targetLanguage.toLowerCase() == 'km';
     final activeAudioChunks = (autoGenderVoice && audioChunks != null && audioChunks.isNotEmpty)
@@ -425,7 +425,7 @@ Use "M" for male speaker and "F" for female speaker.
     while (start < segments.length) {
       int audioIdx = 0;
       double? nextWindowStart;
-      if (visionKeyframeChunks != null && visionKeyframeChunks.isNotEmpty) {
+      if (autoGenderVoice && visionKeyframeChunks != null && visionKeyframeChunks.isNotEmpty) {
         final firstStart = segments[start].start;
         int kfIdx = 0;
         for (int c = 0; c < visionKeyframeChunks.length; c++) {
@@ -458,8 +458,8 @@ Use "M" for male speaker and "F" for female speaker.
 
       final batch = segments.sublist(start, end);
       if (start > 0) {
-        // Light pacing between 60s chunk calls avoids RPM spikes while staying snappy
-        await Future.delayed(const Duration(milliseconds: 400));
+        // Light pacing between batch calls avoids RPM spikes while staying snappy
+        await Future.delayed(Duration(milliseconds: autoGenderVoice ? 250 : 150));
       }
       onProgress?.call(
         start / segments.length,

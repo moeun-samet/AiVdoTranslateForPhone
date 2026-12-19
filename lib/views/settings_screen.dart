@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/translation_model.dart';
 import '../providers/translation_provider.dart';
 import '../theme/app_theme.dart';
+import '../widgets/developer_contact_card.dart';
 import '../widgets/language_selector_card.dart';
 import '../widgets/liquid_glass.dart';
 
@@ -806,10 +807,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildLicenseTab(BuildContext context, TranslationProvider provider, dynamic lic) {
     final isValid = lic.isValid as bool;
-    return _sectionCard(
-      icon: Icons.verified_user_outlined,
-      title: 'Pro License',
-      child: Column(
+    return Column(
+      children: [
+        _sectionCard(
+          icon: Icons.verified_user_outlined,
+          title: 'Pro License',
+          child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // 2x2 Pro License Info Grid (matching Image 6)
@@ -959,6 +962,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ],
       ),
+    ),
+    const SizedBox(height: 14),
+    DeveloperContactCard(isKhmer: provider.uiLang == 'km'),
+      ],
     );
   }
 

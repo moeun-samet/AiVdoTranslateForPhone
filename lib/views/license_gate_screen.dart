@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/translation_provider.dart';
 import '../theme/app_theme.dart';
+import '../widgets/developer_contact_card.dart';
 import '../widgets/liquid_glass.dart';
 
 class LicenseGateScreen extends StatefulWidget {
@@ -171,6 +172,8 @@ class _LicenseGateScreenState extends State<LicenseGateScreen> {
                         style: TextStyle(fontSize: 12.5, color: AppTheme.primary),
                       ),
                     ),
+                    const SizedBox(height: 12),
+                    const DeveloperContactCard(compact: true),
                   ],
                 ),
               ),
