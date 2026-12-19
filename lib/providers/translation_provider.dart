@@ -700,6 +700,12 @@ class TranslationProvider extends ChangeNotifier {
           autoGenderVoice: false,
           speechRate: '+12%',
           isCancelled: () => _cancelled,
+          onRephraseForTts: geminiKeys.isNotEmpty
+              ? (failedText) => _geminiService.rephraseKhmerForTts(
+                    failedKhmer: failedText,
+                    apiKeys: geminiKeys,
+                  )
+              : null,
           onProgress: (p, msg) {
             _statusMessage = msg;
             _steps[3] = _steps[3].copyWith(progress: p * 0.7);

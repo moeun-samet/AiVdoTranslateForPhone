@@ -738,6 +738,49 @@ ${jsonEncode(payloadItems)}
     );
   }
 
+  /// Gently rephrases a single Khmer line that Edge-TTS failed to synthesize
+  /// into a simpler, pure-Khmer equivalent with the exact same meaning.
+  Future<String?> rephraseKhmerForTts({
+    required String failedKhmer,
+    required List<String> apiKeys,
+  }) async {
+    final keys = apiKeys.map((k) => k.trim()).where((k) => k.isNotEmpty).toList();
+    if (keys.isEmpty || failedKhmer.trim().isEmpty) return null;
+    try {
+      final body = jsonEncode({
+        'contents': [
+          {
+            'parts': [
+              {
+                'text':
+                    'Rewrite this Khmer spoken drama line into a slightly simpler, natural spoken Cambodian sentence with the EXACT same meaning. '
+                    'Use 100% pure Khmer script (U+1780-U+17FF) and spaces ONLY — no exclamation marks, no quotes, no English/Thai/Chinese characters. '
+                    'Return ONLY valid JSON: {"text": "..."}\n'
+                    'Line: $failedKhmer',
+              }
+            ]
+          }
+        ],
+        'generationConfig': {
+          'responseMimeType': 'application/json',
+          'temperature': 0.35,
+        },
+      });
+      final raw = await _callWithFailover(
+        keys: keys,
+        requestBody: body,
+        timeoutSec: 8,
+        isMultimodal: false,
+      );
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final text = sanitizeText((decoded['text'] as String? ?? '').trim(), pureKhmer: true);
+      if (text.isNotEmpty && RegExp(r'[\u1780-\u17FF]').hasMatch(text)) {
+        return text;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<void> _repairThaiContamination({
     required List<int> badIndices,
     required List<TimedSegment> translated,

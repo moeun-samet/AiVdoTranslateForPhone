@@ -329,6 +329,7 @@ class TtsService {
     String speechRate = '+12%',
     void Function(double progress, String status)? onProgress,
     bool Function()? isCancelled,
+    Future<String?> Function(String failedText)? onRephraseForTts,
   }) async {
     final cacheDir = await getTemporaryDirectory();
     final ttsDir = Directory('${cacheDir.path}/tts_cache');
@@ -343,14 +344,14 @@ class TtsService {
     final failedIndices = <int>[];
 
     final httpClient = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10)
-      ..maxConnectionsPerHost = 6
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..maxConnectionsPerHost = 5
       ..userAgent =
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0';
 
-    // Sliding pool of 6 workers avoids Edge-TTS concurrent WebSocket throttling/drops
+    // Sliding pool of 5 workers keeps Microsoft Edge-TTS happy with near-zero drops
     // while still staying much faster than the old chunk-barrier loop.
-    const concurrency = 6;
+    const concurrency = 5;
 
     Future<void> worker() async {
       while (true) {
@@ -417,22 +418,61 @@ class TtsService {
         final voice = autoGenderVoice
             ? TtsVoice.forGenderAndLanguage(targetLangCode, seg.gender, defaultVoice)
             : defaultVoice;
-        final hash = sha1.convert(utf8.encode('${voice.id}:$speechRate:$text')).toString().substring(0, 16);
-        final outPath = '${ttsDir.path}/seg_tts_$hash.mp3';
-        final outFile = File(outPath);
 
         await Future.delayed(const Duration(milliseconds: 300));
-        final audioBytes = await _synthesizeSingleWithRetry(
+        // Fast 2-attempt check first; if Edge-TTS still fails, immediately & silently
+        // ask Gemini (full fast-model 429 failover pool) to rephrase into simpler pure Khmer!
+        final res = await _synthesizeSingleWithRetryDetailed(
           text: text,
           voiceId: voice.id,
           rate: speechRate,
+          maxAttempts: 2,
         );
+        Uint8List? audioBytes = res.bytes;
+        String finalText = text;
+
+        if ((audioBytes == null || audioBytes.length <= 300) &&
+            onRephraseForTts != null &&
+            isCancelled?.call() != true) {
+          final alt = await onRephraseForTts(text);
+          if (alt != null && alt.trim().isNotEmpty && alt.trim() != text.trim()) {
+            final altRes = await _synthesizeSingleWithRetryDetailed(
+              text: alt.trim(),
+              voiceId: voice.id,
+              rate: '+0%',
+              maxAttempts: 3,
+            );
+            if (altRes.bytes != null && altRes.bytes!.length > 300) {
+              audioBytes = altRes.bytes;
+              finalText = alt.trim();
+            }
+          }
+        }
+
+        // Last quick Edge-TTS fallback on original text with neutral +0% if rephrase was unavailable
+        if ((audioBytes == null || audioBytes.length <= 300) && isCancelled?.call() != true) {
+          final finalRes = await _synthesizeSingleWithRetryDetailed(
+            text: '${text.replaceAll(RegExp(r'[!?.,]+$'), '').trim()} ។',
+            voiceId: voice.id,
+            rate: '+0%',
+            maxAttempts: 2,
+          );
+          if (finalRes.bytes != null && finalRes.bytes!.length > 300) {
+            audioBytes = finalRes.bytes;
+          }
+        }
+
         if (audioBytes != null && audioBytes.length > 300) {
-          await outFile.writeAsBytes(audioBytes, flush: false);
-          results[idx] = seg.copyWith(audioPath: outPath);
+          final finalHash = sha1.convert(utf8.encode('${voice.id}:$speechRate:$finalText')).toString().substring(0, 16);
+          final finalPath = '${ttsDir.path}/seg_tts_$finalHash.mp3';
+          await File(finalPath).writeAsBytes(audioBytes, flush: false);
+          results[idx] = seg.copyWith(translatedText: finalText, audioPath: finalPath);
           okCount++;
         } else {
-          ErrorLogService.instance.record('Edge-TTS', 'Failed segment #${seg.index}: $text');
+          ErrorLogService.instance.record(
+            'Edge-TTS',
+            'Failed segment #${seg.index}: $text (${res.error ?? 'empty audio'})',
+          );
         }
         completed++;
         onProgress?.call(
@@ -465,22 +505,53 @@ class TtsService {
     String rate = '+12%',
     HttpClient? sharedClient,
   }) async {
-    for (int attempt = 0; attempt < 4; attempt++) {
+    final res = await _synthesizeSingleWithRetryDetailed(
+      text: text,
+      voiceId: voiceId,
+      rate: rate,
+      sharedClient: sharedClient,
+    );
+    return res.bytes;
+  }
+
+  Future<({Uint8List? bytes, String? error})> _synthesizeSingleWithRetryDetailed({
+    required String text,
+    required String voiceId,
+    String rate = '+12%',
+    HttpClient? sharedClient,
+    int maxAttempts = 4,
+  }) async {
+    String? lastErr;
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        final useText = (attempt >= 2 && !text.endsWith('។') && !text.endsWith('?') && !text.endsWith('!'))
-            ? '$text\u200b។'
-            : text;
+        String useText = text;
+        String useRate = rate;
+        if (attempt == 2 && !text.endsWith('។') && !text.endsWith('?') && !text.endsWith('!')) {
+          useText = '$text\u200b។';
+        } else if (attempt == 3) {
+          useText = '${text.replaceAll(RegExp(r'[!?.,]+$'), '').trim()} ។';
+          useRate = '+0%';
+        } else if (attempt == 4) {
+          useText = '${text.replaceAll(RegExp(r'[!?.,]+'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim()}។';
+          useRate = '+0%';
+        } else if (attempt >= 5) {
+          useText = text.replaceAll(RegExp(r'[!?.,]+'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+          useRate = '+5%';
+        }
         final bytes = await _edgeStreamBytes(
           text: useText,
           voiceId: voiceId,
-          rate: rate,
+          rate: useRate,
           sharedClient: sharedClient,
         );
-        if (bytes.isNotEmpty) return bytes;
-      } catch (_) {}
-      await Future.delayed(Duration(milliseconds: 180 * (attempt + 1)));
+        if (bytes.length > 300) return (bytes: bytes, error: null);
+        lastErr = 'empty audio (${bytes.length}B)';
+      } catch (e) {
+        lastErr = e.toString();
+      }
+      await Future.delayed(Duration(milliseconds: 300 * (attempt + 1)));
     }
-    return null;
+    return (bytes: null, error: lastErr);
   }
 
   static String _dateToString() {
@@ -520,7 +591,7 @@ class TtsService {
     req.headers.set('Accept-Language', 'en-US,en;q=0.9');
     req.headers.set('Cookie', 'muid=${_generateMuid()};');
 
-    final resp = await req.close().timeout(const Duration(seconds: 10));
+    final resp = await req.close().timeout(const Duration(seconds: 15));
     if (resp.statusCode != 101) {
       final dateHdr = resp.headers.value('date');
       if (resp.statusCode == 403 && dateHdr != null) {
@@ -602,7 +673,7 @@ class TtsService {
         '$ssml';
     ws.add(ssmlMsg);
 
-    return completer.future.timeout(const Duration(seconds: 12), onTimeout: () {
+    return completer.future.timeout(const Duration(seconds: 18), onTimeout: () {
       ws.close();
       return audioBuffer.toBytes();
     });
