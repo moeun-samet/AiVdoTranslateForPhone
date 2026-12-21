@@ -239,9 +239,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.text('Export MP4'), findsOneWidget);
-    expect(find.textContaining('Piseth'), findsOneWidget);
-    expect(find.textContaining('Sreymom'), findsOneWidget);
-    expect(find.text('+ Add Voice'), findsOneWidget);
+    expect(find.textContaining('All (0)'), findsOneWidget);
+    expect(find.text('+ Voice'), findsOneWidget);
 
     final idx = provider.addSegmentAt(2.0, translatedText: 'សួស្តីបង', gender: 'M');
     expect(idx, 0);

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
@@ -839,5 +840,100 @@ class FfmpegService {
 
     await completer.future;
     onProgress?.call(1.0, 'Export complete!');
+  }
+
+  static final LinkedHashMap<String, Uint8List> _thumbMemoryCache = LinkedHashMap();
+  static const int _maxThumbMemoryEntries = 140;
+  static final Map<String, Future<Uint8List?>> _inFlightThumbs = {};
+  static Future<void> _thumbQueue = Future.value();
+
+  /// Clears in-memory timeline thumbnails for a previous video.
+  static Future<void> clearTimelineThumbnailsCache([String? videoPath]) async {
+    if (videoPath == null) {
+      _thumbMemoryCache.clear();
+      return;
+    }
+    final prefix = '${videoPath.hashCode.abs()}_';
+    _thumbMemoryCache.removeWhere((k, _) => k.startsWith(prefix));
+  }
+
+  /// Synchronous LRU cache lookup so visible filmstrip tiles never flicker.
+  static Uint8List? getCachedThumbSync(String videoPath, int sec) {
+    final cacheKey = '${videoPath.hashCode.abs()}_$sec';
+    return _thumbMemoryCache[cacheKey];
+  }
+
+  /// Extracts (or returns cached) exact frame at [sec] using fast `-ss` before `-i`.
+  /// Never decodes the entire video; each visible 2s tile loads in ~50-100ms.
+  static Future<Uint8List?> getOrExtractFrameAtSec({
+    required String videoPath,
+    required int sec,
+  }) {
+    final videoHash = videoPath.hashCode.abs();
+    final cacheKey = '${videoHash}_$sec';
+    final cached = _thumbMemoryCache.remove(cacheKey);
+    if (cached != null) {
+      _thumbMemoryCache[cacheKey] = cached;
+      return Future.value(cached);
+    }
+
+    final existingFuture = _inFlightThumbs[cacheKey];
+    if (existingFuture != null) return existingFuture;
+
+    final future = _enqueueThumbExtract(
+      videoPath: videoPath,
+      sec: sec,
+      cacheKey: cacheKey,
+      videoHash: videoHash,
+    );
+    _inFlightThumbs[cacheKey] = future;
+    future.whenComplete(() => _inFlightThumbs.remove(cacheKey));
+    return future;
+  }
+
+  static Future<Uint8List?> _enqueueThumbExtract({
+    required String videoPath,
+    required int sec,
+    required String cacheKey,
+    required int videoHash,
+  }) {
+    final completer = Completer<Uint8List?>();
+    _thumbQueue = _thumbQueue.then((_) async {
+      try {
+        if (!File(videoPath).existsSync()) {
+          completer.complete(null);
+          return;
+        }
+        final tmpDir = await getTemporaryDirectory();
+        final outDir = Directory('${tmpDir.path}/timeline_thumbs_v3_$videoHash');
+        if (!await outDir.exists()) {
+          await outDir.create(recursive: true);
+        }
+        final outFile = File('${outDir.path}/t_$sec.jpg');
+        if (!await outFile.exists() || await outFile.length() == 0) {
+          final session = await FFmpegKit.execute(
+            '-y -threads 1 -ss $sec -i "$videoPath" -an -frames:v 1 -vf "scale=160:-2" -q:v 7 "${outFile.path}"',
+          );
+          final rc = await session.getReturnCode();
+          if (!ReturnCode.isSuccess(rc) || !await outFile.exists()) {
+            completer.complete(null);
+            return;
+          }
+        }
+        final bytes = await outFile.readAsBytes();
+        if (bytes.isEmpty) {
+          completer.complete(null);
+          return;
+        }
+        _thumbMemoryCache[cacheKey] = bytes;
+        if (_thumbMemoryCache.length > _maxThumbMemoryEntries) {
+          _thumbMemoryCache.remove(_thumbMemoryCache.keys.first);
+        }
+        completer.complete(bytes);
+      } catch (_) {
+        if (!completer.isCompleted) completer.complete(null);
+      }
+    });
+    return completer.future;
   }
 }

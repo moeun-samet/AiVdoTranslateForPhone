@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/translation_model.dart';
 import '../providers/translation_provider.dart';
+import '../services/ffmpeg_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/liquid_glass.dart';
 import '../widgets/script_editor/capcut_timeline.dart';
@@ -18,11 +19,18 @@ class ScriptEditorScreen extends StatefulWidget {
 }
 
 class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
+  final ValueNotifier<double> _playheadNotifier = ValueNotifier<double>(0.0);
   String _genderFilter = 'ALL'; // ALL, M, F
-  double _playheadSec = 0.0;
   bool _isScrubbing = false;
   int? _selectedClipIndex;
   bool _regeneratingClip = false;
+  String? _thumbVideoPath;
+
+  @override
+  void dispose() {
+    _playheadNotifier.dispose();
+    super.dispose();
+  }
 
   double _resolveDurationSec(TranslationProvider provider, List<TimedSegment> segs) {
     final probeDur = provider.probeInfo?.durationSec ?? 0.0;
@@ -30,7 +38,7 @@ class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
     if (segs.isNotEmpty) {
       return segs.map((s) => s.end).reduce((a, b) => a > b ? a : b) + 2.0;
     }
-    return 30.0;
+    return 0.0;
   }
 
   TimedSegment? _selectedSegment(List<TimedSegment> segs) {
@@ -88,6 +96,18 @@ class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
     }
   }
 
+  void _cycleFilter() {
+    setState(() {
+      if (_genderFilter == 'ALL') {
+        _genderFilter = 'M';
+      } else if (_genderFilter == 'M') {
+        _genderFilter = 'F';
+      } else {
+        _genderFilter = 'ALL';
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final provider = Provider.of<TranslationProvider>(context);
@@ -95,153 +115,221 @@ class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
     final totalDurationSec = _resolveDurationSec(provider, allSegments);
     final selectedSeg = _selectedSegment(allSegments);
     final previewPath = provider.previewVideoPath ?? provider.selectedVideo?.path;
-    final screenH = MediaQuery.of(context).size.height;
-    final previewHeight = (screenH * 0.30).clamp(168.0, 260.0);
+    final selectedVideoPath = provider.selectedVideo?.path;
+    if (selectedVideoPath != _thumbVideoPath) {
+      FfmpegService.clearTimelineThumbnailsCache(_thumbVideoPath);
+      _thumbVideoPath = selectedVideoPath;
+    }
+    final isLight = Theme.of(context).brightness == Brightness.light;
+    final isMutedOriginal = provider.settings.vocalRemovalMode == 'mute_original';
+
+    final filterLabel = _genderFilter == 'ALL'
+        ? '${provider.tr('All', 'ទាំងអស់')} (${allSegments.length})'
+        : (_genderFilter == 'M'
+            ? 'Piseth (${allSegments.where((s) => s.gender == 'M').length})'
+            : 'Sreymom (${allSegments.where((s) => s.gender == 'F').length})');
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 96),
+      padding: const EdgeInsets.fromLTRB(0, 2, 0, 88),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 1. Compact Top Bar: Title on left, Export MP4 + More menu on right
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  provider.tr('Script Studio', 'កាត់តស្គ្រីប & សំឡេង'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.3,
-                    color: Theme.of(context).brightness == Brightness.light
-                        ? const Color(0xFF0F172A)
-                        : AppTheme.textPrimary,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              _CompactExportButton(
-                label: provider.isExporting
-                    ? provider.tr('Exporting...', 'កំពុងនាំចេញ...')
-                    : provider.tr('Export MP4', 'នាំចេញ MP4'),
-                onTap: (provider.result == null || provider.isExporting)
-                    ? null
-                    : () async {
-                        final res = await provider.exportVideo();
-                        if (!context.mounted) return;
-                        if (res != null && res.isSuccess) {
-                          showLiquidToast(
-                            context,
-                            provider.tr(
-                              'Video exported to Gallery successfully!',
-                              'បាននាំចេញវីដេអូទៅ Gallery ជោគជ័យ!',
-                            ),
-                          );
-                        }
-                      },
-              ),
-              const SizedBox(width: 4),
-              PopupMenuButton<String>(
-                icon: const Icon(Icons.more_vert_rounded),
-                color: AppTheme.surface,
-                onSelected: (value) async {
-                  switch (value) {
-                    case 'import_srt':
-                      await _handleImportSrt(context, provider);
-                      break;
-                    case 'save_srt':
-                      await provider.exportSrt();
-                      if (context.mounted) {
-                        showLiquidToast(
-                          context,
-                          provider.tr('Saved .SRT subtitle file!', 'បានរក្សាទុកឯកសារ .SRT!'),
-                        );
-                      }
-                      break;
-                    case 'sync_voice':
-                      await provider.updateSettings(
-                        provider.settings.copyWith(
-                          enableSyncVoice: !provider.settings.enableSyncVoice,
-                        ),
-                      );
-                      break;
-                    case 'reset':
-                      setState(() => _selectedClipIndex = null);
-                      provider.reset();
-                      break;
-                  }
-                },
-                itemBuilder: (_) => [
-                  PopupMenuItem(
-                    value: 'import_srt',
-                    enabled: !provider.isProcessing,
-                    child: Text(provider.tr('Import .SRT', 'នាំចូល .SRT')),
-                  ),
-                  PopupMenuItem(
-                    value: 'save_srt',
-                    enabled: provider.result != null,
-                    child: Text(provider.tr('Save .SRT', 'រក្សាទុក .SRT')),
-                  ),
-                  PopupMenuItem(
-                    value: 'sync_voice',
-                    enabled: !provider.isProcessing,
-                    child: Text(
-                      provider.settings.enableSyncVoice
-                          ? provider.tr('Sync Voice: ON', 'Sync Voice: បើក')
-                          : provider.tr('Sync Voice: OFF', 'Sync Voice: បិទ'),
+          // 1. Compact CapCut Top Bar
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    provider.tr('Script Studio', 'កាត់តស្គ្រីប & សំឡេង'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.3,
+                      color: isLight ? const Color(0xFF0F172A) : AppTheme.textPrimary,
                     ),
                   ),
-                  PopupMenuItem(
-                    value: 'reset',
-                    enabled: provider.result != null,
-                    child: Text(provider.tr('Reset Script', 'កំណត់ឡើងវិញ')),
+                ),
+                // Compact Piseth/Sreymom quick filter pill
+                GestureDetector(
+                  onTap: _cycleFilter,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Text(
+                      filterLabel,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: _genderFilter == 'M'
+                            ? const Color(0xFF38BDF8)
+                            : (_genderFilter == 'F'
+                                ? AppTheme.studioPink
+                                : AppTheme.textSecondary),
+                      ),
+                    ),
                   ),
-                ],
-              ),
-            ],
+                ),
+                const SizedBox(width: 8),
+                _CompactExportButton(
+                  label: provider.isExporting
+                      ? provider.tr('Exporting...', 'កំពុងនាំចេញ...')
+                      : provider.tr('Export MP4', 'នាំចេញ'),
+                  onTap: (provider.result == null || provider.isExporting)
+                      ? null
+                      : () async {
+                          final res = await provider.exportVideo();
+                          if (!context.mounted) return;
+                          if (res != null && res.isSuccess) {
+                            showLiquidToast(
+                              context,
+                              provider.tr(
+                                'Video exported to Gallery successfully!',
+                                'បាននាំចេញវីដេអូទៅ Gallery ជោគជ័យ!',
+                              ),
+                            );
+                          }
+                        },
+                ),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert_rounded, size: 20),
+                  color: AppTheme.surface,
+                  onSelected: (value) async {
+                    switch (value) {
+                      case 'import_srt':
+                        await _handleImportSrt(context, provider);
+                        break;
+                      case 'save_srt':
+                        await provider.exportSrt();
+                        if (context.mounted) {
+                          showLiquidToast(
+                            context,
+                            provider.tr('Saved .SRT subtitle file!', 'បានរក្សាទុកឯកសារ .SRT!'),
+                          );
+                        }
+                        break;
+                      case 'sync_voice':
+                        await provider.updateSettings(
+                          provider.settings.copyWith(
+                            enableSyncVoice: !provider.settings.enableSyncVoice,
+                          ),
+                        );
+                        break;
+                      case 'reset':
+                        setState(() => _selectedClipIndex = null);
+                        provider.reset();
+                        break;
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'import_srt',
+                      enabled: !provider.isProcessing,
+                      child: Text(provider.tr('Import .SRT', 'នាំចូល .SRT')),
+                    ),
+                    PopupMenuItem(
+                      value: 'save_srt',
+                      enabled: provider.result != null,
+                      child: Text(provider.tr('Save .SRT', 'រក្សាទុក .SRT')),
+                    ),
+                    PopupMenuItem(
+                      value: 'sync_voice',
+                      enabled: !provider.isProcessing,
+                      child: Text(
+                        provider.settings.enableSyncVoice
+                            ? provider.tr('Sync Voice: ON', 'Sync Voice: បើក')
+                            : provider.tr('Sync Voice: OFF', 'Sync Voice: បិទ'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'reset',
+                      enabled: provider.result != null,
+                      child: Text(provider.tr('Reset Script', 'កំណត់ឡើងវិញ')),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 8),
 
-          // 2. Video Preview Area (~30-32% screen height)
-          SizedBox(
-            height: previewHeight,
+          // 2. Pure-Black CapCut Video Preview + Transport Strip (~45% height)
+          Expanded(
             child: CapCutVideoPreview(
               videoPath: previewPath,
               totalDurationSec: totalDurationSec,
-              playheadSec: _playheadSec,
+              playheadNotifier: _playheadNotifier,
               isSeekingFromTimeline: _isScrubbing,
               segments: allSegments,
               emptyLabel: provider.tr(
                 'Select a video in Studio to preview & edit timeline',
                 'ជ្រើសរើសវីដេអូក្នុង Studio ដើម្បីមើល និងកាត់ត',
               ),
-              onPlaybackPositionChanged: (sec) {
-                if (mounted && !_isScrubbing) {
-                  setState(() => _playheadSec = sec.clamp(0.0, totalDurationSec));
-                }
-              },
+              trailingTransportWidget: selectedSeg != null
+                  ? GestureDetector(
+                      onTap: () => _openClipSheet(context, provider, selectedSeg),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppTheme.primary.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          'Clip #${selectedSeg.index + 1}',
+                          style: const TextStyle(
+                            color: AppTheme.primary,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    )
+                  : null,
             ),
           ),
-          const SizedBox(height: 10),
 
-          // 3. Interactive CapCut-Style Timeline + Filter Chips
-          Expanded(
+          // 3. Authentic 3-Track CapCut Timeline (Video + Audio Waveform + Orange Subtitle)
+          SizedBox(
+            height: 170,
             child: CapCutTimeline(
               segments: allSegments,
+              videoPath: selectedVideoPath,
               totalDurationSec: totalDurationSec,
-              playheadSec: _playheadSec,
+              playheadNotifier: _playheadNotifier,
               selectedIndex: _selectedClipIndex,
               genderFilter: _genderFilter,
-              onFilterChanged: (f) => setState(() => _genderFilter = f),
-              onScrubChanged: (sec) => setState(() => _playheadSec = sec),
+              isMutedOriginal: isMutedOriginal,
+              onToggleMuteOriginal: () {
+                provider.updateSettings(
+                  provider.settings.copyWith(
+                    vocalRemovalMode: isMutedOriginal ? 'acoustic_suppress' : 'mute_original',
+                  ),
+                );
+              },
+              onAddVoiceTap: () {
+                final insertedIdx = provider.addSegmentAt(
+                  _playheadNotifier.value,
+                  translatedText: provider.tr('បន្ថែមអត្ថបទ...', 'បន្ថែមអត្ថបទ...'),
+                  gender: TimedSegment.normalizeGender(provider.selectedVoice.gender),
+                );
+                setState(() => _selectedClipIndex = insertedIdx);
+                final segs = provider.result?.segments ?? const <TimedSegment>[];
+                if (insertedIdx >= 0 && insertedIdx < segs.length) {
+                  _openClipSheet(context, provider, segs[insertedIdx]);
+                }
+              },
               onScrubStateChanged: (scrubbing) => setState(() => _isScrubbing = scrubbing),
               onClipTapped: (seg) {
-                setState(() {
-                  _selectedClipIndex = seg.index;
-                  _playheadSec = seg.start;
-                });
+                setState(() => _selectedClipIndex = seg.index);
+                _playheadNotifier.value = seg.start;
                 _openClipSheet(context, provider, seg);
               },
               onClipMoved: (index, newStart, newEnd) {
@@ -253,84 +341,82 @@ class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
                   );
                 }
               },
-              emptyTimelineLabel: provider.tr(
-                'No voice clips yet. Tap Auto Dub or + Add Voice below.',
-                'មិនទាន់មានឈុតសំឡេងទេ។ ចុច Auto Dub ឬ + Add Voice ខាងក្រោម។',
-              ),
-              allLabel: provider.tr('All', 'ទាំងអស់'),
-              pisethLabel: 'Piseth',
-              sreymomLabel: 'Sreymom',
+              emptyAudioHint: provider.tr('Extracted Audio / + Tap to add voice', 'សំឡេងដើម / + ចុចបន្ថែមសំឡេង'),
+              emptyTextHint: provider.tr('Khmer Subtitles (Auto Dub)', 'អក្សរខ្មែរ (ចុច Auto Dub)'),
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
 
           // 4. Bottom Contextual Toolbar
-          CapCutToolbar(
-            isProcessing: provider.isProcessing,
-            hasVideo: provider.selectedVideo != null,
-            hasSelectedClip: selectedSeg != null,
-            isRegeneratingClip: _regeneratingClip,
-            autoDubLabel: provider.isProcessing
-                ? provider.tr('Scanning...', 'កំពុងស្កេន...')
-                : provider.tr('Auto Dub', 'បញ្ចូល AI'),
-            addVoiceLabel: provider.tr('+ Add Voice', '+ បន្ថែមសំឡេង'),
-            editTextLabel: provider.tr('Edit Text', 'កែអត្ថបទ'),
-            switchVoiceLabel: provider.tr('Switch Voice', 'ប្ដូរសំឡេង'),
-            regenerateLabel: provider.tr('Regenerate', 'បង្កើតឡើងវិញ'),
-            deleteLabel: provider.tr('Delete', 'លុប'),
-            onAutoDub: () async {
-              await provider.startTranslation();
-              if (!context.mounted) return;
-              if (provider.status == AppStateStatus.error &&
-                  (provider.errorMessage ?? '').isNotEmpty) {
-                showLiquidToast(context, provider.errorMessage!, isError: true);
-              }
-            },
-            onAddVoice: () {
-              final insertedIdx = provider.addSegmentAt(
-                _playheadSec,
-                translatedText: provider.tr('បន្ថែមអត្ថបទ...', 'បន្ថែមអត្ថបទ...'),
-                gender: TimedSegment.normalizeGender(provider.selectedVoice.gender),
-              );
-              setState(() => _selectedClipIndex = insertedIdx);
-              final segs = provider.result?.segments ?? const <TimedSegment>[];
-              if (insertedIdx >= 0 && insertedIdx < segs.length) {
-                _openClipSheet(context, provider, segs[insertedIdx]);
-              }
-            },
-            onEditText: selectedSeg == null
-                ? null
-                : () => _openClipSheet(context, provider, selectedSeg),
-            onSwitchVoice: selectedSeg == null
-                ? null
-                : () {
-                    final nextG = selectedSeg.gender == 'M' ? 'F' : 'M';
-                    provider.updateSegment(
-                      selectedSeg.index,
-                      selectedSeg.copyWith(gender: nextG),
-                    );
-                  },
-            onRegenerate: selectedSeg == null
-                ? null
-                : () async {
-                    setState(() => _regeneratingClip = true);
-                    final ok = await provider.regenerateSegmentTts(selectedSeg.index);
-                    if (!context.mounted) return;
-                    setState(() => _regeneratingClip = false);
-                    showLiquidToast(
-                      context,
-                      ok
-                          ? provider.tr('Clip voice regenerated!', 'បានបង្កើតសំឡេងឈុតឡើងវិញ!')
-                          : provider.tr('Failed to regenerate clip.', 'បរាជ័យក្នុងការបង្កើតសំឡេង'),
-                      isError: !ok,
-                    );
-                  },
-            onDelete: selectedSeg == null
-                ? null
-                : () {
-                    provider.deleteSegment(selectedSeg.index);
-                    setState(() => _selectedClipIndex = null);
-                  },
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: CapCutToolbar(
+              isProcessing: provider.isProcessing,
+              hasVideo: provider.selectedVideo != null,
+              hasSelectedClip: selectedSeg != null,
+              isRegeneratingClip: _regeneratingClip,
+              autoDubLabel: provider.isProcessing
+                  ? provider.tr('Scanning', 'កំពុងស្កេន')
+                  : provider.tr('Auto Dub', 'បញ្ចូល AI'),
+              addVoiceLabel: provider.tr('+ Voice', '+ សំឡេង'),
+              editTextLabel: provider.tr('Edit', 'កែអត្ថបទ'),
+              switchVoiceLabel: provider.tr('Voice', 'ប្ដូរសំឡេង'),
+              regenerateLabel: provider.tr('Regen', 'បង្កើតថ្មី'),
+              deleteLabel: provider.tr('Delete', 'លុប'),
+              onAutoDub: () async {
+                await provider.startTranslation();
+                if (!context.mounted) return;
+                if (provider.status == AppStateStatus.error &&
+                    (provider.errorMessage ?? '').isNotEmpty) {
+                  showLiquidToast(context, provider.errorMessage!, isError: true);
+                }
+              },
+              onAddVoice: () {
+                final insertedIdx = provider.addSegmentAt(
+                  _playheadNotifier.value,
+                  translatedText: provider.tr('បន្ថែមអត្ថបទ...', 'បន្ថែមអត្ថបទ...'),
+                  gender: TimedSegment.normalizeGender(provider.selectedVoice.gender),
+                );
+                setState(() => _selectedClipIndex = insertedIdx);
+                final segs = provider.result?.segments ?? const <TimedSegment>[];
+                if (insertedIdx >= 0 && insertedIdx < segs.length) {
+                  _openClipSheet(context, provider, segs[insertedIdx]);
+                }
+              },
+              onEditText: selectedSeg == null
+                  ? null
+                  : () => _openClipSheet(context, provider, selectedSeg),
+              onSwitchVoice: selectedSeg == null
+                  ? null
+                  : () {
+                      final nextG = selectedSeg.gender == 'M' ? 'F' : 'M';
+                      provider.updateSegment(
+                        selectedSeg.index,
+                        selectedSeg.copyWith(gender: nextG),
+                      );
+                    },
+              onRegenerate: selectedSeg == null
+                  ? null
+                  : () async {
+                      setState(() => _regeneratingClip = true);
+                      final ok = await provider.regenerateSegmentTts(selectedSeg.index);
+                      if (!context.mounted) return;
+                      setState(() => _regeneratingClip = false);
+                      showLiquidToast(
+                        context,
+                        ok
+                            ? provider.tr('Clip voice regenerated!', 'បានបង្កើតសំឡេងឈុតឡើងវិញ!')
+                            : provider.tr('Failed to regenerate clip.', 'បរាជ័យក្នុងការបង្កើតសំឡេង'),
+                        isError: !ok,
+                      );
+                    },
+              onDelete: selectedSeg == null
+                  ? null
+                  : () {
+                      provider.deleteSegment(selectedSeg.index);
+                      setState(() => _selectedClipIndex = null);
+                    },
+            ),
           ),
         ],
       ),
@@ -353,20 +439,19 @@ class _CompactExportButton extends StatelessWidget {
         color: Colors.transparent,
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(18),
           child: Ink(
-            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
             decoration: BoxDecoration(
-              gradient: AppTheme.exportGradient,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.25)),
+              color: AppTheme.primary,
+              borderRadius: BorderRadius.circular(18),
             ),
             child: Text(
               label,
               style: const TextStyle(
-                color: Colors.white,
+                color: Color(0xFF04101A),
                 fontSize: 12,
-                fontWeight: FontWeight.w700,
+                fontWeight: FontWeight.w800,
               ),
             ),
           ),
