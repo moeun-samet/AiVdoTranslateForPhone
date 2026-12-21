@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/translation_model.dart';
 import 'error_log_service.dart';
@@ -308,17 +309,71 @@ class TtsService {
         .replaceAll("'", '&apos;');
   }
 
+  /// Strips non-spoken stage tags, emojis, control chars, and ZWSP before TTS
+  /// so Edge-TTS does not fail or return empty (0B) audio.
+  static String sanitizeTextForTts(String raw) {
+    var s = raw
+        .replaceAll(RegExp(r'[\u0000-\u001F\u007F\u200B-\u200D\uFEFF\uFE0F]'), '')
+        .replaceAll(RegExp(r'\[[^\]]*\]|\([^\)]*\)|【[^】]*】'), ' ')
+        .replaceAll(RegExp(r'[♪♫★☆•◆◇■□●○►◀▶▲▼]'), ' ')
+        .replaceAll(
+          RegExp(r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]', unicode: true),
+          ' ',
+        )
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    // If only punctuation remains, treat as empty/unspoken
+    if (s.replaceAll(RegExp(r'[!?.,។៕៖\-\s]+'), '').isEmpty) {
+      return '';
+    }
+    return s;
+  }
+
   static String buildSsml({
     required String text,
     required String voiceId,
     String rate = '+0%',
     String pitch = '+0Hz',
   }) {
-    final escaped = _escapeXml(text.trim());
+    final cleaned = sanitizeTextForTts(text);
+    final escaped = _escapeXml(cleaned);
     return "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>"
         "<voice name='$voiceId'>"
         "<prosody pitch='$pitch' rate='$rate' volume='+0%'>$escaped</prosody>"
         '</voice></speak>';
+  }
+
+  static String _escapeUnicodeForLog(String input) {
+    final sb = StringBuffer();
+    for (final rune in input.runes) {
+      if (rune >= 0x20 && rune <= 0x7E) {
+        sb.writeCharCode(rune);
+      } else {
+        sb.write('\\u{${rune.toRadixString(16).toUpperCase()}}');
+      }
+    }
+    return sb.toString();
+  }
+
+  static void _logSegmentTts({
+    required int index,
+    required String voiceId,
+    required int bytes,
+    required String status,
+    required String text,
+    String? preservedPath,
+  }) {
+    // Edge-TTS outputs 48kbps CBR MP3 (~6 bytes/ms). Flag non-empty text with 0B or <100ms (<600B).
+    final durationMs = bytes > 0 ? (bytes / 6.0).round() : 0;
+    final flag = (text.trim().isNotEmpty && (bytes == 0 || durationMs < 100))
+        ? ' [WARN:ZERO_OR_SHORT]'
+        : '';
+    debugPrint(
+      '[TTS] [$index] | voice_id=$voiceId | status=$status$flag | '
+      'byte_size=$bytes | duration_ms=$durationMs | '
+      'text="$text" | unicode="${_escapeUnicodeForLog(text)}"'
+      '${preservedPath != null ? ' | file=$preservedPath' : ''}',
+    );
   }
 
   Future<TtsSynthesisResult> synthesizeSegments({
@@ -336,6 +391,10 @@ class TtsService {
     if (!await ttsDir.exists()) {
       await ttsDir.create(recursive: true);
     }
+    final debugDir = Directory('${cacheDir.path}/tts_debug');
+    if (!await debugDir.exists()) {
+      await debugDir.create(recursive: true);
+    }
 
     final results = List<TimedSegment>.from(segments);
     int completed = 0;
@@ -349,9 +408,9 @@ class TtsService {
       ..userAgent =
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0';
 
-    // Sliding pool of 5 workers keeps Microsoft Edge-TTS happy with near-zero drops
-    // while still staying much faster than the old chunk-barrier loop.
-    const concurrency = 5;
+    // Sliding pool of 4 workers + light 80ms pacing keeps Edge-TTS rate limits
+    // happy while staying fast.
+    const concurrency = 4;
 
     Future<void> worker() async {
       while (true) {
@@ -360,37 +419,76 @@ class TtsService {
         if (idx >= segments.length) break;
 
         final seg = segments[idx];
-        final text = seg.translatedText.trim().isNotEmpty ? seg.translatedText.trim() : seg.text.trim();
+        final rawText = seg.translatedText.trim().isNotEmpty ? seg.translatedText.trim() : seg.text.trim();
+        final text = sanitizeTextForTts(rawText);
         if (text.isEmpty) {
+          _logSegmentTts(
+            index: seg.index,
+            voiceId: defaultVoice.id,
+            bytes: 0,
+            status: 'SKIPPED_EMPTY',
+            text: rawText,
+          );
           completed++;
           continue;
         }
 
-        final voice = autoGenderVoice
-            ? TtsVoice.forGenderAndLanguage(targetLangCode, seg.gender, defaultVoice)
-            : defaultVoice;
+        final voice = defaultVoice;
+        final voiceId = voice.id;
+        final startMs = (seg.start * 1000).round();
+        final preservedPath = '${debugDir.path}/segment_${seg.index}_$startMs.mp3';
 
-        final hash = sha1.convert(utf8.encode('${voice.id}:$speechRate:$text')).toString().substring(0, 16);
+        final hash = sha1.convert(utf8.encode('$voiceId:$speechRate:$text')).toString().substring(0, 16);
         final outPath = '${ttsDir.path}/seg_tts_$hash.mp3';
         final outFile = File(outPath);
 
         if (await outFile.exists() && await outFile.length() > 700) {
-          results[idx] = seg.copyWith(audioPath: outPath);
+          final cachedBytes = await outFile.length();
+          await outFile.copy(preservedPath);
+          _logSegmentTts(
+            index: seg.index,
+            voiceId: voiceId,
+            bytes: cachedBytes,
+            status: 'CACHED',
+            text: text,
+            preservedPath: preservedPath,
+          );
+          results[idx] = seg.copyWith(audioPath: preservedPath);
           okCount++;
           completed++;
         } else {
-          final audioBytes = await _synthesizeSingleWithRetry(
+          // Light throttling between WebSocket requests
+          await Future.delayed(const Duration(milliseconds: 80));
+          final res = await _synthesizeSingleWithRetryDetailed(
             text: text,
-            voiceId: voice.id,
+            voiceId: voiceId,
             rate: speechRate,
             sharedClient: httpClient,
+            maxAttempts: 3,
           );
+          final audioBytes = res.bytes;
           if (audioBytes != null && audioBytes.length > 300) {
             await outFile.writeAsBytes(audioBytes, flush: false);
-            results[idx] = seg.copyWith(audioPath: outPath);
+            await File(preservedPath).writeAsBytes(audioBytes, flush: false);
+            _logSegmentTts(
+              index: seg.index,
+              voiceId: voiceId,
+              bytes: audioBytes.length,
+              status: 'OK(HTTP_101)',
+              text: text,
+              preservedPath: preservedPath,
+            );
+            results[idx] = seg.copyWith(audioPath: preservedPath);
             okCount++;
             completed++;
           } else {
+            _logSegmentTts(
+              index: seg.index,
+              voiceId: voiceId,
+              bytes: audioBytes?.length ?? 0,
+              status: 'RETRY_QUEUED(${res.error ?? 'empty'})',
+              text: text,
+            );
             failedIndices.add(idx);
           }
         }
@@ -414,37 +512,44 @@ class TtsService {
       for (final idx in failedIndices) {
         if (isCancelled?.call() == true) break;
         final seg = segments[idx];
-        final text = seg.translatedText.trim().isNotEmpty ? seg.translatedText.trim() : seg.text.trim();
-        final voice = autoGenderVoice
-            ? TtsVoice.forGenderAndLanguage(targetLangCode, seg.gender, defaultVoice)
-            : defaultVoice;
+        final rawText = seg.translatedText.trim().isNotEmpty ? seg.translatedText.trim() : seg.text.trim();
+        final text = sanitizeTextForTts(rawText);
+        if (text.isEmpty) {
+          completed++;
+          continue;
+        }
+        final voice = defaultVoice;
+        final voiceId = voice.id;
 
         await Future.delayed(const Duration(milliseconds: 300));
         // Fast 2-attempt check first; if Edge-TTS still fails, immediately & silently
         // ask Gemini (full fast-model 429 failover pool) to rephrase into simpler pure Khmer!
         final res = await _synthesizeSingleWithRetryDetailed(
           text: text,
-          voiceId: voice.id,
+          voiceId: voiceId,
           rate: speechRate,
           maxAttempts: 2,
         );
         Uint8List? audioBytes = res.bytes;
         String finalText = text;
 
+        String finalStatus = 'RECOVERED_EDGE';
         if ((audioBytes == null || audioBytes.length <= 300) &&
             onRephraseForTts != null &&
             isCancelled?.call() != true) {
           final alt = await onRephraseForTts(text);
-          if (alt != null && alt.trim().isNotEmpty && alt.trim() != text.trim()) {
+          final cleanedAlt = alt != null ? sanitizeTextForTts(alt) : '';
+          if (cleanedAlt.isNotEmpty && cleanedAlt != text) {
             final altRes = await _synthesizeSingleWithRetryDetailed(
-              text: alt.trim(),
-              voiceId: voice.id,
+              text: cleanedAlt,
+              voiceId: voiceId,
               rate: '+0%',
               maxAttempts: 3,
             );
             if (altRes.bytes != null && altRes.bytes!.length > 300) {
               audioBytes = altRes.bytes;
-              finalText = alt.trim();
+              finalText = cleanedAlt;
+              finalStatus = 'RECOVERED_REPHRASE';
             }
           }
         }
@@ -453,25 +558,57 @@ class TtsService {
         if ((audioBytes == null || audioBytes.length <= 300) && isCancelled?.call() != true) {
           final finalRes = await _synthesizeSingleWithRetryDetailed(
             text: '${text.replaceAll(RegExp(r'[!?.,]+$'), '').trim()} ។',
-            voiceId: voice.id,
+            voiceId: voiceId,
             rate: '+0%',
             maxAttempts: 2,
           );
           if (finalRes.bytes != null && finalRes.bytes!.length > 300) {
             audioBytes = finalRes.bytes;
+            finalStatus = 'RECOVERED_NEUTRAL';
+          }
+        }
+
+        // True last-resort safety net: if Edge-TTS failed all attempts, use Google TTS
+        // so this line is NEVER dead silent in the exported video.
+        if ((audioBytes == null || audioBytes.length <= 300) && isCancelled?.call() != true) {
+          final gttsBytes = await _synthesizeGoogleTtsFallback(finalText, targetLangCode);
+          if (gttsBytes != null && gttsBytes.length > 300) {
+            audioBytes = gttsBytes;
+            finalStatus = 'RECOVERED_GTTS';
           }
         }
 
         if (audioBytes != null && audioBytes.length > 300) {
-          final finalHash = sha1.convert(utf8.encode('${voice.id}:$speechRate:$finalText')).toString().substring(0, 16);
+          final finalHash = sha1.convert(utf8.encode('$voiceId:$speechRate:$finalText')).toString().substring(0, 16);
           final finalPath = '${ttsDir.path}/seg_tts_$finalHash.mp3';
+          final startMs = (seg.start * 1000).round();
+          final preservedPath = '${debugDir.path}/segment_${seg.index}_$startMs.mp3';
           await File(finalPath).writeAsBytes(audioBytes, flush: false);
-          results[idx] = seg.copyWith(translatedText: finalText, audioPath: finalPath);
+          await File(preservedPath).writeAsBytes(audioBytes, flush: false);
+          _logSegmentTts(
+            index: seg.index,
+            voiceId: voiceId,
+            bytes: audioBytes.length,
+            status: finalStatus,
+            text: finalText,
+            preservedPath: preservedPath,
+          );
+          results[idx] = seg.copyWith(
+            translatedText: finalText,
+            audioPath: preservedPath,
+          );
           okCount++;
         } else {
+          _logSegmentTts(
+            index: seg.index,
+            voiceId: voiceId,
+            bytes: audioBytes?.length ?? 0,
+            status: 'FAILED(${res.error ?? 'empty audio'})',
+            text: finalText,
+          );
           ErrorLogService.instance.record(
             'Edge-TTS',
-            'Failed segment #${seg.index}: $text (${res.error ?? 'empty audio'})',
+            'Failed segment #${seg.index}: $finalText (${res.error ?? 'empty audio'})',
           );
         }
         completed++;
@@ -490,6 +627,44 @@ class TtsService {
       segmentsWithAudio: results,
       isSuccess: okCount > 0,
     );
+  }
+
+  /// Last-resort TTS fallback using Google Translate TTS (`client=tw-ob`) when
+  /// Edge-TTS fails all retry/rephrase attempts, preventing silent gaps.
+  Future<Uint8List?> _synthesizeGoogleTtsFallback(String text, String langCode) async {
+    final cleaned = text
+        .replaceAll(RegExp(r'[\u200B-\u200D\uFEFF]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty) return null;
+    final tl = langCode.trim().isEmpty ? 'km' : langCode.trim().toLowerCase();
+    final clipped = cleaned.length > 180 ? cleaned.substring(0, 180) : cleaned;
+    final uri = Uri.https('translate.google.com', '/translate_tts', {
+      'ie': 'UTF-8',
+      'client': 'tw-ob',
+      'tl': tl,
+      'q': clipped,
+    });
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 8));
+      req.headers.set(
+        HttpHeaders.userAgentHeader,
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      );
+      final resp = await req.close().timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) return null;
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in resp) {
+        builder.add(chunk);
+      }
+      final bytes = builder.takeBytes();
+      return bytes.length > 300 ? bytes : null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<Uint8List?> synthesizeSingleBytes({
@@ -527,7 +702,7 @@ class TtsService {
         String useText = text;
         String useRate = rate;
         if (attempt == 2 && !text.endsWith('។') && !text.endsWith('?') && !text.endsWith('!')) {
-          useText = '$text\u200b។';
+          useText = '$text ។';
         } else if (attempt == 3) {
           useText = '${text.replaceAll(RegExp(r'[!?.,]+$'), '').trim()} ។';
           useRate = '+0%';

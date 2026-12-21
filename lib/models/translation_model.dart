@@ -1,3 +1,5 @@
+import '../services/voice_mapper.dart';
+
 enum TranslationStepStatus { pending, processing, completed, failed }
 
 class Language {
@@ -108,35 +110,33 @@ class TtsVoice {
   ];
 
   static TtsVoice forGenderAndLanguage(String langCode, String gender, TtsVoice fallback) {
-    final g = TimedSegment.normalizeGender(gender);
-    if (langCode == 'km') {
-      return g == 'M' ? piseth : sreymom;
-    }
-    if (langCode == 'en') {
-      return g == 'M' ? andrew : ava;
-    }
-    if (langCode == 'zh') {
-      return g == 'M' ? yunxi : xiaoxiao;
-    }
-    if (langCode == 'th') {
-      return g == 'M' ? niwat : premwadee;
-    }
-    return fallback;
+    return VoiceMapper.resolveVoice(
+      langCode: langCode,
+      genderOrSpeaker: gender,
+      fallback: fallback,
+    );
   }
 }
 
 class TimedSegment {
   /// Normalizes 'M'/'m'/'Male'/'male' -> 'M', everything else -> 'F'.
   static String normalizeGender(String? raw) {
-    final g = (raw ?? '').trim().toUpperCase();
-    return g.startsWith('M') ? 'M' : 'F';
+    return VoiceMapper.tryNormalizeSpeaker(raw) == 'male' ? 'M' : 'F';
   }
+
+  /// Normalizes 'M'/'m'/'Male'/'male' -> 'male', everything else -> 'female'.
+  static String normalizeSpeaker(String? raw) {
+    return VoiceMapper.tryNormalizeSpeaker(raw) ?? 'female';
+  }
+
+  String get speaker => normalizeSpeaker(gender);
   final int index;
   final double start;
   final double end;
   final String text;
   final String translatedText;
   final String gender; // 'M' or 'F'
+  final String? speakerId;
   final String? audioPath;
 
   const TimedSegment({
@@ -146,6 +146,7 @@ class TimedSegment {
     required this.text,
     required this.translatedText,
     this.gender = 'F',
+    this.speakerId,
     this.audioPath,
   });
 
@@ -158,6 +159,7 @@ class TimedSegment {
     String? text,
     String? translatedText,
     String? gender,
+    String? speakerId,
     String? audioPath,
   }) {
     return TimedSegment(
@@ -167,6 +169,7 @@ class TimedSegment {
       text: text ?? this.text,
       translatedText: translatedText ?? this.translatedText,
       gender: gender ?? this.gender,
+      speakerId: speakerId ?? this.speakerId,
       audioPath: audioPath ?? this.audioPath,
     );
   }

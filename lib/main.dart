@@ -2,14 +2,16 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'providers/translation_provider.dart';
+import 'services/background_task_service.dart';
 import 'services/error_log_service.dart';
 import 'theme/app_theme.dart';
 import 'views/home_screen.dart';
 import 'views/license_gate_screen.dart';
 import 'widgets/liquid_glass.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await BackgroundTaskService.instance.initialize();
   FlutterError.onError = (details) {
     ErrorLogService.instance.record('Flutter', details.exceptionAsString());
     FlutterError.presentError(details);

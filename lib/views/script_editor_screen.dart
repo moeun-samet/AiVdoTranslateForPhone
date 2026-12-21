@@ -5,6 +5,10 @@ import '../models/translation_model.dart';
 import '../providers/translation_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/liquid_glass.dart';
+import '../widgets/script_editor/capcut_timeline.dart';
+import '../widgets/script_editor/capcut_toolbar.dart';
+import '../widgets/script_editor/capcut_video_preview.dart';
+import '../widgets/script_editor/clip_edit_sheet.dart';
 
 class ScriptEditorScreen extends StatefulWidget {
   const ScriptEditorScreen({super.key});
@@ -14,429 +18,355 @@ class ScriptEditorScreen extends StatefulWidget {
 }
 
 class _ScriptEditorScreenState extends State<ScriptEditorScreen> {
-  final _searchCtrl = TextEditingController();
-  String _query = '';
   String _genderFilter = 'ALL'; // ALL, M, F
+  double _playheadSec = 0.0;
+  bool _isScrubbing = false;
+  int? _selectedClipIndex;
+  bool _regeneratingClip = false;
 
-  @override
-  void dispose() {
-    _searchCtrl.dispose();
-    super.dispose();
+  double _resolveDurationSec(TranslationProvider provider, List<TimedSegment> segs) {
+    final probeDur = provider.probeInfo?.durationSec ?? 0.0;
+    if (probeDur > 0) return probeDur;
+    if (segs.isNotEmpty) {
+      return segs.map((s) => s.end).reduce((a, b) => a > b ? a : b) + 2.0;
+    }
+    return 30.0;
   }
 
-  String _fmt(double sec) {
-    final m = (sec ~/ 60).toString().padLeft(2, '0');
-    final s = (sec % 60).toStringAsFixed(1).padLeft(4, '0');
-    return '$m:$s';
+  TimedSegment? _selectedSegment(List<TimedSegment> segs) {
+    final idx = _selectedClipIndex;
+    if (idx == null || idx < 0 || idx >= segs.length) return null;
+    return segs[idx];
   }
 
-  void _editSegmentDialog(BuildContext context, TranslationProvider provider, TimedSegment seg) {
-    final ctrl = TextEditingController(text: seg.translatedText);
-    String gender = seg.gender;
-
-    showDialog(
+  void _openClipSheet(BuildContext context, TranslationProvider provider, TimedSegment seg) {
+    final allSegs = provider.result?.segments ?? const <TimedSegment>[];
+    final maxDur = _resolveDurationSec(provider, allSegs);
+    showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          backgroundColor: AppTheme.surface,
-          title: Text(
-            'Segment #${seg.index + 1} (${_fmt(seg.start)} - ${_fmt(seg.end)})',
-            style: const TextStyle(fontSize: 15),
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(seg.text, style: const TextStyle(fontSize: 12, color: AppTheme.textMuted)),
-              const SizedBox(height: 10),
-              TextField(
-                controller: ctrl,
-                maxLines: 3,
-                decoration: const InputDecoration(labelText: 'Translated Dialogue'),
-              ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  const Text('Speaker Gender:', style: TextStyle(fontSize: 12)),
-                  ChoiceChip(
-                    label: const Text('Female'),
-                    selected: gender == 'F',
-                    onSelected: (_) => setState(() => gender = 'F'),
-                  ),
-                  ChoiceChip(
-                    label: const Text('Male'),
-                    selected: gender == 'M',
-                    onSelected: (_) => setState(() => gender = 'M'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-            ElevatedButton(
-              onPressed: () {
-                provider.updateSegment(
-                  seg.index,
-                  seg.copyWith(translatedText: ctrl.text.trim(), gender: gender),
-                );
-                Navigator.pop(ctx);
-              },
-              child: const Text('Save'),
-            ),
-          ],
-        ),
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => ClipEditSheet(
+        segment: seg,
+        maxDurationSec: maxDur,
+        onRegenerateTts: (idx) async {
+          final ok = await provider.regenerateSegmentTts(idx);
+          if (context.mounted) {
+            showLiquidToast(
+              context,
+              ok
+                  ? provider.tr('Clip voice regenerated!', 'បានបង្កើតសំឡេងឈុតឡើងវិញ!')
+                  : provider.tr('Failed to regenerate clip voice.', 'បរាជ័យក្នុងការបង្កើតសំឡេងឡើងវិញ'),
+              isError: !ok,
+            );
+          }
+          return ok;
+        },
+        onSave: (updated) {
+          provider.updateSegment(seg.index, updated);
+        },
       ),
     );
   }
 
-  Widget _gridActionButton({
-    required String label,
-    required VoidCallback? onTap,
-    Gradient? gradient,
-    bool active = false,
-  }) {
-    final isLight = Theme.of(context).brightness == Brightness.light;
-    final disabled = onTap == null;
-    final textColor = gradient != null
-        ? Colors.white.withValues(alpha: disabled ? 0.78 : 1.0)
-        : (disabled
-            ? (isLight ? Colors.black38 : Colors.white54)
-            : (isLight ? const Color(0xFF0F172A) : Colors.white));
-
-    return Expanded(
-      child: Opacity(
-        opacity: (gradient != null && disabled) ? 0.62 : 1.0,
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            onTap: onTap,
-            borderRadius: BorderRadius.circular(14),
-            child: Ink(
-              height: 44,
-              decoration: BoxDecoration(
-                gradient: gradient,
-                color: gradient == null
-                    ? (active
-                        ? AppTheme.studioIndigo.withValues(alpha: 0.28)
-                        : (isLight
-                            ? Colors.white.withValues(alpha: 0.75)
-                            : Colors.white.withValues(alpha: 0.08)))
-                    : null,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: gradient != null
-                      ? Colors.white.withValues(alpha: 0.28)
-                      : (active
-                          ? AppTheme.studioIndigo
-                          : (isLight
-                              ? Colors.black.withValues(alpha: 0.12)
-                              : Colors.white.withValues(alpha: 0.16))),
-                ),
-              ),
-              child: Center(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: textColor,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
+  Future<void> _handleImportSrt(BuildContext context, TranslationProvider provider) async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['srt', 'txt'],
     );
+    if (res != null && res.files.single.path != null) {
+      final count = await provider.importSrtFile(
+        res.files.single.path!,
+        res.files.single.name,
+      );
+      if (context.mounted) {
+        showLiquidToast(
+          context,
+          provider.tr('Imported $count SRT lines', 'បាននាំចូល $count បន្ទាត់ .SRT'),
+        );
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final provider = Provider.of<TranslationProvider>(context);
     final allSegments = provider.result?.segments ?? const <TimedSegment>[];
+    final totalDurationSec = _resolveDurationSec(provider, allSegments);
+    final selectedSeg = _selectedSegment(allSegments);
+    final previewPath = provider.previewVideoPath ?? provider.selectedVideo?.path;
+    final screenH = MediaQuery.of(context).size.height;
+    final previewHeight = (screenH * 0.30).clamp(168.0, 260.0);
 
-    final filtered = allSegments.where((seg) {
-      if (_genderFilter != 'ALL' && seg.gender != _genderFilter) return false;
-      if (_query.isNotEmpty) {
-        final q = _query.toLowerCase();
-        return seg.translatedText.toLowerCase().contains(q) || seg.text.toLowerCase().contains(q);
-      }
-      return true;
-    }).toList();
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 108),
-      children: [
-        // 2x3 Quick Action Grid (matching Studio Script layout)
-        Row(
-          children: [
-            _gridActionButton(
-              label: provider.isProcessing
-                  ? provider.tr('Scanning...', 'កំពុងស្កេន...')
-                  : provider.tr('Auto AI Dub', 'បញ្ចូលសំឡេង AI'),
-              gradient: AppTheme.brandGradient,
-              onTap: (provider.selectedVideo == null || provider.isProcessing)
-                  ? null
-                  : () async {
-                      await provider.startTranslation();
-                      if (!context.mounted) return;
-                      if (provider.status == AppStateStatus.error &&
-                          (provider.errorMessage ?? '').isNotEmpty) {
-                        showLiquidToast(context, provider.errorMessage!, isError: true);
-                      }
-                    },
-            ),
-            const SizedBox(width: 8),
-            _gridActionButton(
-              label: provider.isExporting
-                  ? provider.tr('Exporting...', 'កំពុងនាំចេញ...')
-                  : provider.tr('Export MP4', 'នាំចេញ MP4'),
-              gradient: AppTheme.exportGradient,
-              onTap: (provider.result == null || provider.isExporting)
-                  ? null
-                  : () => provider.exportVideo(),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            _gridActionButton(
-              label: provider.tr('Import .SRT', 'នាំចូល .SRT'),
-              onTap: provider.isProcessing
-                  ? null
-                  : () async {
-                      final res = await FilePicker.platform.pickFiles(
-                        type: FileType.custom,
-                        allowedExtensions: ['srt', 'txt'],
-                      );
-                      if (res != null && res.files.single.path != null) {
-                        await provider.importSrtFile(res.files.single.path!, res.files.single.name);
-                      }
-                    },
-            ),
-            const SizedBox(width: 8),
-            _gridActionButton(
-              label: provider.tr('Save .SRT', 'រក្សាទុក .SRT'),
-              onTap: provider.result == null ? null : () => provider.exportSrt(),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            _gridActionButton(
-              label: provider.settings.enableSyncVoice
-                  ? provider.tr('Sync Voice: ON', 'Sync Voice: បើក')
-                  : provider.tr('Sync Voice: OFF', 'Sync Voice: បិទ'),
-              active: provider.settings.enableSyncVoice,
-              onTap: provider.isProcessing
-                  ? null
-                  : () => provider.updateSettings(
-                        provider.settings.copyWith(enableSyncVoice: !provider.settings.enableSyncVoice),
-                      ),
-            ),
-            const SizedBox(width: 8),
-            _gridActionButton(
-              label: provider.tr('Reset Script', 'កំណត់ឡើងវិញ'),
-              onTap: provider.result == null ? null : provider.reset,
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-
-        // Search input
-        TextField(
-          controller: _searchCtrl,
-          onChanged: (v) => setState(() => _query = v.trim()),
-          decoration: InputDecoration(
-            hintText: provider.tr('Search Khmer text...', 'ស្វែងរកអត្ថបទខ្មែរ...'),
-            prefixIcon: const Icon(Icons.search, size: 18, color: AppTheme.textMuted),
-            suffixIcon: _query.isNotEmpty
-                ? IconButton(
-                    icon: const Icon(Icons.clear, size: 16),
-                    onPressed: () {
-                      _searchCtrl.clear();
-                      setState(() => _query = '');
-                    },
-                  )
-                : null,
-            isDense: true,
-          ),
-          style: const TextStyle(fontSize: 13),
-        ),
-        if (provider.result != null && provider.result!.attributionSource.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: provider.result!.attributionSource.contains('GTX')
-                    ? Colors.amber.withValues(alpha: 0.16)
-                    : AppTheme.accentSuccess.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                '♂ ${provider.result!.segments.where((s) => TimedSegment.normalizeGender(s.gender) == 'M').length}  •  '
-                '♀ ${provider.result!.segments.where((s) => TimedSegment.normalizeGender(s.gender) == 'F').length}  •  '
-                '${provider.result!.attributionSource}',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: provider.result!.attributionSource.contains('GTX')
-                      ? Colors.amber.shade300
-                      : AppTheme.accentSuccess,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 96),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 1. Compact Top Bar: Title on left, Export MP4 + More menu on right
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  provider.tr('Script Studio', 'កាត់តស្គ្រីប & សំឡេង'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                    color: Theme.of(context).brightness == Brightness.light
+                        ? const Color(0xFF0F172A)
+                        : AppTheme.textPrimary,
+                  ),
                 ),
               ),
+              const SizedBox(width: 8),
+              _CompactExportButton(
+                label: provider.isExporting
+                    ? provider.tr('Exporting...', 'កំពុងនាំចេញ...')
+                    : provider.tr('Export MP4', 'នាំចេញ MP4'),
+                onTap: (provider.result == null || provider.isExporting)
+                    ? null
+                    : () async {
+                        final res = await provider.exportVideo();
+                        if (!context.mounted) return;
+                        if (res != null && res.isSuccess) {
+                          showLiquidToast(
+                            context,
+                            provider.tr(
+                              'Video exported to Gallery successfully!',
+                              'បាននាំចេញវីដេអូទៅ Gallery ជោគជ័យ!',
+                            ),
+                          );
+                        }
+                      },
+              ),
+              const SizedBox(width: 4),
+              PopupMenuButton<String>(
+                icon: const Icon(Icons.more_vert_rounded),
+                color: AppTheme.surface,
+                onSelected: (value) async {
+                  switch (value) {
+                    case 'import_srt':
+                      await _handleImportSrt(context, provider);
+                      break;
+                    case 'save_srt':
+                      await provider.exportSrt();
+                      if (context.mounted) {
+                        showLiquidToast(
+                          context,
+                          provider.tr('Saved .SRT subtitle file!', 'បានរក្សាទុកឯកសារ .SRT!'),
+                        );
+                      }
+                      break;
+                    case 'sync_voice':
+                      await provider.updateSettings(
+                        provider.settings.copyWith(
+                          enableSyncVoice: !provider.settings.enableSyncVoice,
+                        ),
+                      );
+                      break;
+                    case 'reset':
+                      setState(() => _selectedClipIndex = null);
+                      provider.reset();
+                      break;
+                  }
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    value: 'import_srt',
+                    enabled: !provider.isProcessing,
+                    child: Text(provider.tr('Import .SRT', 'នាំចូល .SRT')),
+                  ),
+                  PopupMenuItem(
+                    value: 'save_srt',
+                    enabled: provider.result != null,
+                    child: Text(provider.tr('Save .SRT', 'រក្សាទុក .SRT')),
+                  ),
+                  PopupMenuItem(
+                    value: 'sync_voice',
+                    enabled: !provider.isProcessing,
+                    child: Text(
+                      provider.settings.enableSyncVoice
+                          ? provider.tr('Sync Voice: ON', 'Sync Voice: បើក')
+                          : provider.tr('Sync Voice: OFF', 'Sync Voice: បិទ'),
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'reset',
+                    enabled: provider.result != null,
+                    child: Text(provider.tr('Reset Script', 'កំណត់ឡើងវិញ')),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+
+          // 2. Video Preview Area (~30-32% screen height)
+          SizedBox(
+            height: previewHeight,
+            child: CapCutVideoPreview(
+              videoPath: previewPath,
+              totalDurationSec: totalDurationSec,
+              playheadSec: _playheadSec,
+              isSeekingFromTimeline: _isScrubbing,
+              segments: allSegments,
+              emptyLabel: provider.tr(
+                'Select a video in Studio to preview & edit timeline',
+                'ជ្រើសរើសវីដេអូក្នុង Studio ដើម្បីមើល និងកាត់ត',
+              ),
+              onPlaybackPositionChanged: (sec) {
+                if (mounted && !_isScrubbing) {
+                  setState(() => _playheadSec = sec.clamp(0.0, totalDurationSec));
+                }
+              },
             ),
+          ),
+          const SizedBox(height: 10),
+
+          // 3. Interactive CapCut-Style Timeline + Filter Chips
+          Expanded(
+            child: CapCutTimeline(
+              segments: allSegments,
+              totalDurationSec: totalDurationSec,
+              playheadSec: _playheadSec,
+              selectedIndex: _selectedClipIndex,
+              genderFilter: _genderFilter,
+              onFilterChanged: (f) => setState(() => _genderFilter = f),
+              onScrubChanged: (sec) => setState(() => _playheadSec = sec),
+              onScrubStateChanged: (scrubbing) => setState(() => _isScrubbing = scrubbing),
+              onClipTapped: (seg) {
+                setState(() {
+                  _selectedClipIndex = seg.index;
+                  _playheadSec = seg.start;
+                });
+                _openClipSheet(context, provider, seg);
+              },
+              onClipMoved: (index, newStart, newEnd) {
+                if (index >= 0 && index < allSegments.length) {
+                  final seg = allSegments[index];
+                  provider.updateSegment(
+                    index,
+                    seg.copyWith(start: newStart, end: newEnd),
+                  );
+                }
+              },
+              emptyTimelineLabel: provider.tr(
+                'No voice clips yet. Tap Auto Dub or + Add Voice below.',
+                'មិនទាន់មានឈុតសំឡេងទេ។ ចុច Auto Dub ឬ + Add Voice ខាងក្រោម។',
+              ),
+              allLabel: provider.tr('All', 'ទាំងអស់'),
+              pisethLabel: 'Piseth',
+              sreymomLabel: 'Sreymom',
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          // 4. Bottom Contextual Toolbar
+          CapCutToolbar(
+            isProcessing: provider.isProcessing,
+            hasVideo: provider.selectedVideo != null,
+            hasSelectedClip: selectedSeg != null,
+            isRegeneratingClip: _regeneratingClip,
+            autoDubLabel: provider.isProcessing
+                ? provider.tr('Scanning...', 'កំពុងស្កេន...')
+                : provider.tr('Auto Dub', 'បញ្ចូល AI'),
+            addVoiceLabel: provider.tr('+ Add Voice', '+ បន្ថែមសំឡេង'),
+            editTextLabel: provider.tr('Edit Text', 'កែអត្ថបទ'),
+            switchVoiceLabel: provider.tr('Switch Voice', 'ប្ដូរសំឡេង'),
+            regenerateLabel: provider.tr('Regenerate', 'បង្កើតឡើងវិញ'),
+            deleteLabel: provider.tr('Delete', 'លុប'),
+            onAutoDub: () async {
+              await provider.startTranslation();
+              if (!context.mounted) return;
+              if (provider.status == AppStateStatus.error &&
+                  (provider.errorMessage ?? '').isNotEmpty) {
+                showLiquidToast(context, provider.errorMessage!, isError: true);
+              }
+            },
+            onAddVoice: () {
+              final insertedIdx = provider.addSegmentAt(
+                _playheadSec,
+                translatedText: provider.tr('បន្ថែមអត្ថបទ...', 'បន្ថែមអត្ថបទ...'),
+                gender: TimedSegment.normalizeGender(provider.selectedVoice.gender),
+              );
+              setState(() => _selectedClipIndex = insertedIdx);
+              final segs = provider.result?.segments ?? const <TimedSegment>[];
+              if (insertedIdx >= 0 && insertedIdx < segs.length) {
+                _openClipSheet(context, provider, segs[insertedIdx]);
+              }
+            },
+            onEditText: selectedSeg == null
+                ? null
+                : () => _openClipSheet(context, provider, selectedSeg),
+            onSwitchVoice: selectedSeg == null
+                ? null
+                : () {
+                    final nextG = selectedSeg.gender == 'M' ? 'F' : 'M';
+                    provider.updateSegment(
+                      selectedSeg.index,
+                      selectedSeg.copyWith(gender: nextG),
+                    );
+                  },
+            onRegenerate: selectedSeg == null
+                ? null
+                : () async {
+                    setState(() => _regeneratingClip = true);
+                    final ok = await provider.regenerateSegmentTts(selectedSeg.index);
+                    if (!context.mounted) return;
+                    setState(() => _regeneratingClip = false);
+                    showLiquidToast(
+                      context,
+                      ok
+                          ? provider.tr('Clip voice regenerated!', 'បានបង្កើតសំឡេងឈុតឡើងវិញ!')
+                          : provider.tr('Failed to regenerate clip.', 'បរាជ័យក្នុងការបង្កើតសំឡេង'),
+                      isError: !ok,
+                    );
+                  },
+            onDelete: selectedSeg == null
+                ? null
+                : () {
+                    provider.deleteSegment(selectedSeg.index);
+                    setState(() => _selectedClipIndex = null);
+                  },
           ),
         ],
-        const SizedBox(height: 10),
-
-        // Filter Pills: All | Piseth | Sreymom
-        Row(
-          children: [
-            _filterPill(provider.tr('All', 'ទាំងអស់'), 'ALL'),
-            const SizedBox(width: 8),
-            _filterPill(provider.tr('♂ Piseth', '♂ ពិសិដ្ឋ'), 'M'),
-            const SizedBox(width: 8),
-            _filterPill(provider.tr('♀ Sreymom', '♀ ស្រីមុំ'), 'F'),
-          ],
-        ),
-        const SizedBox(height: 12),
-
-        if (filtered.isEmpty)
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 34, horizontal: 20),
-            decoration: BoxDecoration(
-              color: AppTheme.surface,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: AppTheme.surfaceBorder),
-            ),
-            child: Column(
-              children: [
-                Icon(
-                  allSegments.isEmpty ? Icons.subtitles_off_outlined : Icons.search_off_rounded,
-                  size: 38,
-                  color: AppTheme.textMuted,
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  allSegments.isEmpty
-                      ? 'No Khmer lines yet. Tap "Auto AI Dub" or "Start AI Translation" in Studio or Import an .SRT file.'
-                      : 'No matching segments found.',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 13, color: AppTheme.textSecondary),
-                ),
-              ],
-            ),
-          )
-        else
-          ...filtered.map((seg) {
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: InkWell(
-                onTap: () => _editSegmentDialog(context, provider, seg),
-                borderRadius: BorderRadius.circular(16),
-                child: Container(
-                  padding: const EdgeInsets.all(13),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surface,
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: AppTheme.surfaceBorder),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: AppTheme.studioIndigo.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              '#${seg.index + 1} • ${_fmt(seg.start)} → ${_fmt(seg.end)}',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: AppTheme.primary,
-                              ),
-                            ),
-                          ),
-                          const Spacer(),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: (seg.gender == 'M' ? AppTheme.secondary : AppTheme.studioPink)
-                                  .withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              seg.gender == 'M' ? '♂ Male' : '♀ Female',
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                                color: seg.gender == 'M' ? AppTheme.secondary : AppTheme.studioPink,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        seg.text,
-                        style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
-                      ),
-                      const SizedBox(height: 5),
-                      Text(
-                        seg.translatedText,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          }),
-      ],
+      ),
     );
   }
+}
 
-  Widget _filterPill(String label, String value) {
-    final active = _genderFilter == value;
-    return Expanded(
-      child: InkWell(
-        onTap: () => setState(() => _genderFilter = value),
-        borderRadius: BorderRadius.circular(20),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          decoration: BoxDecoration(
-            color: active ? AppTheme.studioIndigo : AppTheme.surface,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(
-              color: active ? AppTheme.studioIndigo : AppTheme.surfaceBorder,
+class _CompactExportButton extends StatelessWidget {
+  final String label;
+  final VoidCallback? onTap;
+
+  const _CompactExportButton({required this.label, this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final disabled = onTap == null;
+    return Opacity(
+      opacity: disabled ? 0.50 : 1.0,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(20),
+          child: Ink(
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
+            decoration: BoxDecoration(
+              gradient: AppTheme.exportGradient,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.25)),
             ),
-          ),
-          child: Center(
             child: Text(
               label,
-              style: TextStyle(
+              style: const TextStyle(
+                color: Colors.white,
                 fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: active ? Colors.white : AppTheme.textSecondary,
+                fontWeight: FontWeight.w700,
               ),
             ),
           ),

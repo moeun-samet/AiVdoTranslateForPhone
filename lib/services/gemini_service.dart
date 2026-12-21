@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../models/translation_model.dart';
 import 'error_log_service.dart';
+import 'voice_mapper.dart';
 
 class GeminiTranslationResult {
   final String originalText;
@@ -69,7 +70,7 @@ class GeminiService {
       cleaned.add(name);
     }
 
-    final baseOrder = isMultimodal ? AppConfig.geminiModels : AppConfig.geminiHighQuotaModels;
+    final baseOrder = isMultimodal ? AppConfig.geminiMultimodalModels : AppConfig.geminiHighQuotaModels;
     final ranked = <String>[];
 
     // If discovery returned nothing, fall back strictly to static AppConfig pool
@@ -108,7 +109,7 @@ class GeminiService {
     List<String> keys, {
     required bool isMultimodal,
   }) async {
-    final fallback = isMultimodal ? AppConfig.geminiModels : AppConfig.geminiHighQuotaModels;
+    final fallback = isMultimodal ? AppConfig.geminiMultimodalModels : AppConfig.geminiHighQuotaModels;
     if (keys.isEmpty) return fallback;
 
     final cacheKey = keys.first;
@@ -342,9 +343,9 @@ Listen to this audio carefully and transcribe all spoken dialogue into timestamp
 Source Language hint: $sourceLanguage.
 Return ONLY valid JSON with key "segments":
 [
-  {"start": 0.5, "end": 3.2, "text": "spoken line", "gender": "F"}
+  {"start": 0.5, "end": 3.2, "text": "spoken line", "gender": "female"}
 ]
-Use "M" for male speaker and "F" for female speaker.
+Use "male" for male speaker and "female" for female speaker.
 ''';
 
     final body = jsonEncode({
@@ -377,7 +378,12 @@ Use "M" for male speaker and "F" for female speaker.
       if (text.isEmpty) continue;
       final start = (item['start'] as num?)?.toDouble() ?? (i * 3.0);
       final end = ((item['end'] as num?)?.toDouble() ?? (start + 2.5)).clamp(start + 0.3, 86400.0);
-      final gender = (item['gender'] as String? ?? 'F').toUpperCase() == 'M' ? 'M' : 'F';
+      final rawGender = (item['speaker'] ?? item['gender']) as String?;
+      final parsedSpeaker = VoiceMapper.tryNormalizeSpeaker(rawGender);
+      if (parsedSpeaker == null) {
+        debugPrint('[GeminiGender][WARN] transcribeAudioFallback seg=${segments.length} missing/unknown gender="$rawGender", defaulting to F');
+      }
+      final gender = parsedSpeaker == 'male' ? 'M' : 'F';
       segments.add(TimedSegment(
         index: segments.length,
         start: start,
@@ -510,7 +516,7 @@ Use "M" for male speaker and "F" for female speaker.
           'end': double.parse((s.end - chunkOffsetSec).clamp(0.0, 86400.0).toStringAsFixed(2)),
           'dur': double.parse(s.duration.toStringAsFixed(2)),
           'max_chars': maxChars,
-          'hint_gender': s.gender,
+          if (audioB64 == null && !hasVideoProxy) 'hint_gender': s.gender,
           'text': s.text,
         };
       }).toList();
@@ -518,7 +524,12 @@ Use "M" for male speaker and "F" for female speaker.
       final previousContext = start > 0
           ? translated
               .sublist((start - 5).clamp(0, start), start)
-              .map((s) => {'id': s.index, 'gender': s.gender, 'translated': s.translatedText})
+              .map((s) => {
+                    'id': s.index,
+                    'speaker_id': s.speakerId ?? 'spk_?',
+                    'gender': s.speaker,
+                    'translated': s.translatedText,
+                  })
               .toList()
           : const <Map<String, dynamic>>[];
       final priorMales = start > 0 ? translated.sublist(0, start).where((s) => s.gender == 'M').length : 0;
@@ -541,9 +552,9 @@ Use "M" for male speaker and "F" for female speaker.
 
       final genderRule = (audioB64 != null || hasVideoProxy)
           ? (hasVideoProxy
-              ? '- For EACH segment [start, end], FIRST decide whether the voice continues the previous speaker or switches to a different speaker (male vs female) using the attached MP3 voice timbre AND the nearest timestamped Scene Frame (~0s, ~4s, ~8s, ..., ~56s), plus dialogue pronouns/titles (哥/兄/他/本王 vs 妹/姐/她/姑娘/本宫). Never flip gender solely because a new sentence started. If the frame shows a listener reacting while an off-screen actor speaks, prioritize the actual speaking voice. If all speakers in the video are male, label ALL items "M"; if all are female, label ALL items "F". Set "conf" (0.0-1.0) lower (<0.65) if uncertain.'
-              : '- LISTEN CAREFULLY to the attached audio at each segment [start, end] timestamp to identify whether the actual speaking actor is Male ("M") or Female ("F"). Keep speaker gender consistent with previous_context when the same actor continues speaking. If all speakers in the video are male, label ALL items "M"; if all are female, label ALL items "F". NEVER alternate M/F artificially — only switch gender when a different-gender voice clearly speaks. Set "conf" (0.0-1.0) lower (<0.65) if uncertain.')
-          : '- Keep "hint_gender" (measured from the speaker\'s actual vocal pitch) as the primary speaker gender ("M" or "F"), and only change it if dialogue pronouns clearly prove the opposite. Do NOT alternate M/F artificially.';
+              ? '- STRICT TURN-BY-TURN SPEAKER TRACKING: Evaluate EACH segment [start, end] independently for speaker changes—NEVER merge two different speakers in one segment, and NEVER blindly default to the previous line\'s gender on short replies (e.g., "Yes", "Okay", "បាទ", "ចាស"). Assign a consistent "speaker_id" (e.g. "spk_1", "spk_2") and "gender" ("male" or "female") using the attached MP3 voice timbre, the nearest timestamped Scene Frame (~0s, ~4s, ~8s, ..., ~56s), and dialogue pronouns/replies. If all speakers in the video are male, label ALL items "male"; if all are female, label ALL items "female". Set "conf" (0.0-1.0) lower (<0.65) if uncertain.'
+              : '- STRICT TURN-BY-TURN SPEAKER TRACKING: LISTEN CAREFULLY to the attached audio at EACH segment [start, end] timestamp to assign a consistent "speaker_id" (e.g. "spk_1", "spk_2") and "gender" ("male" or "female"). NEVER blindly inherit the previous line\'s gender when a different person replies—especially on short replies ("Yes", "Okay", "បាទ", "ចាស"). Only keep the same "speaker_id" and "gender" when the SAME voice continues speaking. If all speakers in the video are male, label ALL items "male"; if all are female, label ALL items "female". Set "conf" (0.0-1.0) lower (<0.65) if uncertain.')
+          : '- Evaluate EACH segment independently using "hint_gender" (vocal pitch) and turn-taking context to assign "speaker_id" (e.g. "spk_1", "spk_2") and "gender" ("male" or "female"). Do NOT blindly copy the previous line\'s gender on replies ("Yes", "Okay", "បាទ", "ចាស").';
 
       final prompt = '''
 You are an expert movie & video dubbing translator.
@@ -553,9 +564,10 @@ Target Language: $targetLanguage
 Rules:
 $khmerRules
 $genderRule
+- Every item MUST include "speaker_id" and an explicit "gender" field set to "male" or "female".
 - Return ONLY valid JSON with key "items":
 [
-  {"id": 0, "translated": "...", "gender": "M", "conf": 0.95}
+  {"id": 0, "speaker_id": "spk_1", "gender": "male", "translated": "...", "conf": 0.95}
 ]
 ${previousContext.isNotEmpty ? '\nPrior cast distribution: M=$priorMales, F=$priorFemales.\nPrevious scene context (preserve speaker continuity):\n${jsonEncode(previousContext)}\n' : ''}
 Input segments:
@@ -663,13 +675,22 @@ ${jsonEncode(payloadItems)}
             }
             final txt = sanitizeText(rawTxt, pureKhmer: isKhmer);
             final conf = (hit['conf'] as num?)?.toDouble() ?? 0.90;
-            final rawG = TimedSegment.normalizeGender(hit['gender'] as String? ?? seg.gender);
-            final g = conf < 0.65 ? TimedSegment.normalizeGender(seg.gender) : rawG;
+            final g = parseTranslatedSegmentGender(
+              hit,
+              seg.gender,
+              conf: conf,
+              segmentIndex: seg.index,
+            );
+            final finalTxt = txt.isNotEmpty ? txt : seg.text;
             translated[i] = seg.copyWith(
-              translatedText: txt.isNotEmpty ? txt : seg.text,
+              translatedText: finalTxt,
               gender: g,
             );
           } else {
+            debugPrint(
+              '[GeminiGender][WARN] seg=#${seg.index} missing in Gemini response; '
+              'explicitly keeping hint=${seg.gender}',
+            );
             translated[i] = seg.copyWith(
               translatedText: seg.text,
               gender: TimedSegment.normalizeGender(seg.gender),
@@ -679,6 +700,18 @@ ${jsonEncode(payloadItems)}
         final batchM = translated.sublist(start, end).where((s) => s.gender == 'M').length;
         final batchF = (end - start) - batchM;
         debugPrint('[GeminiGender] batch ${start + 1}..$end offset=${chunkOffsetSec.toStringAsFixed(1)}s frames=${frameB64s.length} audio=${audioB64 != null} -> M=$batchM F=$batchF');
+        for (int i = start; i < end; i++) {
+          final ts = translated[i];
+          final startMs = (ts.start * 1000).round();
+          final endMs = (ts.end * 1000).round();
+          final trEmpty = ts.translatedText.trim().isEmpty;
+          final missingKhmer = isKhmer && !RegExp(r'[\u1780-\u17FF]').hasMatch(ts.translatedText);
+          final warn = (trEmpty || missingKhmer) ? ' [WARN:EMPTY_OR_UNTRANSLATED]' : '';
+          debugPrint(
+            '[TRANS] [${ts.index}] | start_ms=$startMs | end_ms=$endMs | '
+            'speaker=${ts.speaker}$warn | raw="${ts.text}" | tr="${ts.translatedText}"',
+          );
+        }
 
         // Auto-repair any segment that had Thai/Lao contamination via Gemini, then strip cleanly
         if (isKhmer && badIndices.isNotEmpty) {
@@ -850,6 +883,35 @@ ${jsonEncode(toFix)}
     } catch (_) {
       // Even if repair API fails, sanitizeText(..., pureKhmer: true) already stripped all Thai chars!
     }
+  }
+
+  /// Parses `speaker` or `gender` ("male"/"female"/"M"/"F") from a Gemini item,
+  /// logging an explicit warning and keeping [fallbackGender] if missing/invalid
+  /// or if confidence is below 0.65.
+  static String parseTranslatedSegmentGender(
+    Map<String, dynamic> hit,
+    String fallbackGender, {
+    double conf = 0.90,
+    int? segmentIndex,
+  }) {
+    final fallbackNormalized = TimedSegment.normalizeGender(fallbackGender);
+    final raw = (hit['speaker'] ?? hit['gender'])?.toString();
+    final speaker = VoiceMapper.tryNormalizeSpeaker(raw);
+    if (speaker == null) {
+      debugPrint(
+        '[GeminiGender][WARN] seg=#${segmentIndex ?? hit['id'] ?? '?'} missing/invalid gender="$raw"; '
+        'explicitly keeping fallback=$fallbackNormalized',
+      );
+      return fallbackNormalized;
+    }
+    if (conf < 0.65) {
+      debugPrint(
+        '[GeminiGender][WARN] seg=#${segmentIndex ?? hit['id'] ?? '?'} low conf=${conf.toStringAsFixed(2)} '
+        'for gender="$raw"; explicitly keeping pitch hint=$fallbackNormalized',
+      );
+      return fallbackNormalized;
+    }
+    return speaker == 'male' ? 'M' : 'F';
   }
 
   static final RegExp _femaleHints = RegExp(

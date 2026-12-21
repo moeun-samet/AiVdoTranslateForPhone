@@ -5,6 +5,7 @@ import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:ffmpeg_kit_flutter_new/statistics.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/translation_model.dart';
 import 'anti_copyright_service.dart';
@@ -269,7 +270,25 @@ class FfmpegService {
     final tmpDir = await getTemporaryDirectory();
     final outPath = '${tmpDir.path}/dubbed_track_${DateTime.now().millisecondsSinceEpoch}.wav';
 
-    final validSegs = segments.where((s) => s.audioPath != null && File(s.audioPath!).existsSync()).toList();
+    final validSegs = <TimedSegment>[];
+    for (final s in segments) {
+      final p = s.audioPath;
+      if (p == null) {
+        debugPrint('[FFmpegMix][WARN] seg=#${s.index} missing audioPath (silent gap!)');
+        continue;
+      }
+      final f = File(p);
+      if (!f.existsSync()) {
+        debugPrint('[FFmpegMix][WARN] seg=#${s.index} audio file missing: $p');
+        continue;
+      }
+      final size = f.lengthSync();
+      if (size <= 300) {
+        debugPrint('[FFmpegMix][WARN] seg=#${s.index} abnormal tiny/empty file (${size}B): $p');
+        continue;
+      }
+      validSegs.add(s);
+    }
     if (validSegs.isEmpty) {
       // Generate silent track if no voiceover segments
       final dur = totalDurationSec > 0 ? totalDurationSec : 1.0;
@@ -295,6 +314,10 @@ class FfmpegService {
         } else {
           probeFallbackIdx.add(i);
         }
+        final estMs = (allRawDurations[i] * 1000).round();
+        if (allRawDurations[i] > 0 && estMs < 150) {
+          debugPrint('[FFmpegMix][WARN] seg=#${validSegs[i].index} abnormally short audio (${estMs}ms, ${bytes}B)');
+        }
       } catch (_) {
         probeFallbackIdx.add(i);
       }
@@ -318,7 +341,7 @@ class FfmpegService {
     for (int i = 0; i < validSegs.length; i++) {
       final seg = validSegs[i];
       final rawDur = allRawDurations[i];
-      final spokenDur = rawDur > 0.14 ? (rawDur - 0.14).clamp(0.15, rawDur) : rawDur;
+      final spokenDur = rawDur > 0.14 ? (rawDur - 0.10).clamp(0.25, rawDur) : math.max(0.25, rawDur);
 
       final minStart = prevActualEnd > 0 ? prevActualEnd + 0.04 : 0.0;
       final guaranteedStart = math.max(seg.start, minStart);
@@ -368,15 +391,31 @@ class FfmpegService {
         final slot = placed[globalIdx];
         inputs.write(' -i "${seg.audioPath}"');
 
-        final delayMs = (slot.startSec * 1000).round();
+        final delayMs = (slot.startSec * 1000).round().clamp(0, 86400000);
+        final durMs = (slot.slotDur * 1000).round();
+        final endMs = delayMs + durMs;
+        final origStartMs = (seg.start * 1000).round();
+        final origEndMs = (seg.end * 1000).round();
         final tempoFilter = _buildAtempoChain(slot.tempo);
-        // Strip only leading Edge-TTS silence so voice starts strictly on the actor's mouth,
-        // then time-stretch with zero atrim chopping so every final Khmer syllable rings out 100%.
-        const leadTrim = 'silenceremove=start_periods=1:start_duration=0.01:start_threshold=-52dB,';
-        filters.write(
-          '[$i:a]aformat=sample_rates=24000:channel_layouts=mono,$leadTrim$tempoFilter,'
-          'afade=t=in:d=0.01,adelay=$delayMs[a$i];',
+        // Strip only ultra-quiet leading Edge-TTS silence (-65dB) so short/quiet Khmer words
+        // are never accidentally clipped or silenced, and never chop trailing syllables.
+        const leadTrim = 'silenceremove=start_periods=1:start_duration=0:start_threshold=-65dB,';
+        final segFilter =
+            '[$i:a]aresample=24000,aformat=sample_rates=24000:channel_layouts=mono,$leadTrim$tempoFilter,'
+            'afade=t=in:d=0.01,adelay=$delayMs[a$i];';
+        if (delayMs >= endMs || durMs <= 0) {
+          debugPrint('[FFmpegMix][WARN:INVALID_TIME] seg=#${seg.index} start_ms=$delayMs end_ms=$endMs dur_ms=$durMs');
+        } else if (durMs < 100) {
+          debugPrint('[FFmpegMix][WARN:SHORT_DUR] seg=#${seg.index} dur_ms=$durMs start_ms=$delayMs');
+        }
+        if (delayMs > origEndMs) {
+          debugPrint('[FFmpegMix][WARN:OVERFLOW_PUSH] seg=#${seg.index} placed start_ms=$delayMs > orig_end_ms=$origEndMs (orig_start_ms=$origStartMs)');
+        }
+        debugPrint(
+          '[FFmpegMix] [${seg.index}] | start_ms=$delayMs | end_ms=$endMs | dur_ms=$durMs | '
+          'tempo=${slot.tempo.toStringAsFixed(2)} | filter=$segFilter',
         );
+        filters.write(segFilter);
         mixPads.write('[a$i]');
       }
 

@@ -51,6 +51,21 @@
 	<true/>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
+	<!-- iOS Background Execution Limits:
+	     Unlike Android's indefinite foreground service (dataSync), iOS strictly
+	     limits background execution. When backgrounded, an app typically gets ~30s
+	     of beginBackgroundTask time before suspension; 'fetch' and 'processing'
+	     allow OS-scheduled short background windows via BGTaskScheduler when on
+	     power/network, not continuous multi-minute FFmpeg encoding. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.example.ai_video_translat.processing</string>
+	</array>
 	<key>UIMainStoryboardFile</key>
 	<string>Main</string>
 	<key>UISupportedInterfaceOrientations</key>

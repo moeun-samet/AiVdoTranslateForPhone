@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../models/translation_model.dart';
 
@@ -45,22 +46,33 @@ class GroqService {
     // Deduplicate overlap boundaries & re-index
     final cleaned = <TimedSegment>[];
     for (final s in allSegments) {
-      if (s.text.trim().isEmpty || _hallucinationRe.hasMatch(s.text)) continue;
+      if (s.text.trim().isEmpty || _hallucinationRe.hasMatch(s.text)) {
+        debugPrint('[STT][DROP:DEDUP_HALLUCINATION] ${s.start.toStringAsFixed(2)}..${s.end.toStringAsFixed(2)} text="${s.text}"');
+        continue;
+      }
       if (cleaned.isNotEmpty && (s.start - cleaned.last.end) < -0.35 && s.text.trim() == cleaned.last.text.trim()) {
+        debugPrint('[STT][DROP:DUPLICATE] ${s.start.toStringAsFixed(2)}..${s.end.toStringAsFixed(2)} text="${s.text}"');
         continue;
       }
       final clampedStart = cleaned.isNotEmpty && s.start < cleaned.last.end
           ? cleaned.last.end + 0.02
           : s.start;
       final clampedEnd = s.end <= clampedStart ? clampedStart + 0.4 : s.end;
-      cleaned.add(TimedSegment(
+      final seg = TimedSegment(
         index: cleaned.length,
         start: clampedStart,
         end: clampedEnd,
         text: s.text.trim(),
         translatedText: '',
         gender: 'F',
-      ));
+      );
+      final startMs = (seg.start * 1000).round();
+      final endMs = (seg.end * 1000).round();
+      debugPrint(
+        '[STT] [${seg.index}] | start_ms=$startMs | end_ms=$endMs | '
+        'speaker=${seg.speaker} | raw="${seg.text}"',
+      );
+      cleaned.add(seg);
     }
 
     onProgress?.call(1.0, 'Transcription complete (${cleaned.length} segments).');
@@ -128,18 +140,29 @@ class GroqService {
             for (final raw in rawSegs) {
               final m = raw as Map<String, dynamic>;
               final text = (m['text'] as String? ?? '').trim();
-              if (text.isEmpty || _hallucinationRe.hasMatch(text)) continue;
+              var start = ((m['start'] as num?)?.toDouble() ?? 0.0) + offsetSec;
+              var end = ((m['end'] as num?)?.toDouble() ?? (start + 1.5)) + offsetSec;
+              if (text.isEmpty || _hallucinationRe.hasMatch(text)) {
+                debugPrint('[STT][DROP:EMPTY_OR_HALLUCINATION] start_ms=${(start * 1000).round()} end_ms=${(end * 1000).round()} text="$text"');
+                continue;
+              }
 
-              // Filter out silent / BGM / phantom hallucinations where NO character is actually speaking
+              // Filter out only clear non-speech/phantom hallucinations without dropping real quiet dialogue
               final noSpeechProb = (m['no_speech_prob'] as num?)?.toDouble() ?? 0.0;
               final avgLogProb = (m['avg_logprob'] as num?)?.toDouble() ?? 0.0;
               final compressionRatio = (m['compression_ratio'] as num?)?.toDouble() ?? 1.0;
-              if (noSpeechProb >= 0.85) continue;
-              if (avgLogProb < -1.35 && noSpeechProb >= 0.55) continue;
-              if (compressionRatio > 2.6) continue;
-
-              var start = ((m['start'] as num?)?.toDouble() ?? 0.0) + offsetSec;
-              var end = ((m['end'] as num?)?.toDouble() ?? (start + 1.5)) + offsetSec;
+              if (noSpeechProb >= 0.92) {
+                debugPrint('[STT][DROP:NO_SPEECH] start_ms=${(start * 1000).round()} end_ms=${(end * 1000).round()} noSpeech=${noSpeechProb.toStringAsFixed(2)} text="$text"');
+                continue;
+              }
+              if (avgLogProb < -1.50 && noSpeechProb >= 0.65) {
+                debugPrint('[STT][DROP:LOW_PROB] start_ms=${(start * 1000).round()} end_ms=${(end * 1000).round()} logProb=${avgLogProb.toStringAsFixed(2)} noSpeech=${noSpeechProb.toStringAsFixed(2)} text="$text"');
+                continue;
+              }
+              if (compressionRatio > 3.2) {
+                debugPrint('[STT][DROP:COMPRESSION] start_ms=${(start * 1000).round()} end_ms=${(end * 1000).round()} comp=${compressionRatio.toStringAsFixed(2)} text="$text"');
+                continue;
+              }
 
               // Snap segment start/end to exact spoken word boundaries so voice NEVER plays
               // during leading silence/music before the character opens their mouth.

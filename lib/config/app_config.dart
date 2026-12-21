@@ -29,8 +29,22 @@ class AppConfig {
     'gemini-pro-latest',
   ];
 
-  /// Alias kept for compatibility — all translation uses the unified single-voice pool.
+  /// High-quota pool for text-only translation & fast Khmer TTS rephrase.
   static const List<String> geminiHighQuotaModels = geminiModels;
+
+  /// Smart multimodal pool for Audio+Vision speaker/gender attribution (`isMultimodal: true`).
+  static const List<String> geminiMultimodalModels = [
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-flash-latest',
+    'gemini-2.5-pro',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash-lite',
+    'gemini-flash-lite-latest',
+    'gemini-1.5-flash',
+    'gemini-1.5-pro',
+    'gemini-pro-latest',
+  ];
 
   // Licensing (Settings encryption key kept stable for device_configs cloud backup)
   static const String licenseMasterKey =

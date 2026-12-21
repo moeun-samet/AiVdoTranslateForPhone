@@ -2,14 +2,21 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:ai_video_translat/config/app_config.dart';
 import 'package:ai_video_translat/main.dart';
 import 'package:ai_video_translat/models/translation_model.dart';
+import 'package:ai_video_translat/providers/translation_provider.dart';
+import 'package:ai_video_translat/services/background_task_service.dart';
 import 'package:ai_video_translat/services/gemini_service.dart';
 import 'package:ai_video_translat/services/licensing_service.dart';
+import 'package:ai_video_translat/services/tts_service.dart';
+import 'package:ai_video_translat/services/voice_mapper.dart';
 import 'package:ai_video_translat/services/voice_pitch_detector.dart';
+import 'package:ai_video_translat/views/script_editor_screen.dart';
 
 void main() {
   testWidgets('Blocks entry with LicenseGateScreen when no active license exists',
@@ -132,6 +139,11 @@ void main() {
     expect(singleVoicePool, isNot(contains('text-embedding-004')));
     expect(singleVoicePool, isNot(contains('gemini-live-2.5-flash-preview')));
     expect(singleVoicePool.indexOf('gemini-2.5-flash-lite') < singleVoicePool.indexOf('gemini-2.5-flash'), isTrue);
+
+    final multimodalPool = GeminiService.rankModelsForPool(rawModels, isMultimodal: true);
+    expect(multimodalPool.first, 'gemini-2.5-flash');
+    expect(multimodalPool, isNot(contains('gemma-3-27b-it')));
+    expect(multimodalPool.indexOf('gemini-2.5-flash') < multimodalPool.indexOf('gemini-2.5-flash-lite'), isTrue);
   });
 
   test('LicensingService.parseAndVerifyKeySignature validates format and rejects tampering', () {
@@ -151,4 +163,101 @@ void main() {
     expect(LicensingService.parseAndVerifyKeySignature('PHN-30D-A1B2C3-${sec.toRadixString(16)}-000000000000').valid, isFalse);
     expect(LicensingService.parseAndVerifyKeySignature('PHN-BAD!@#-A1B2-10-$sig').valid, isFalse);
   });
+
+  test('TranslationProvider delegates cancellation to BackgroundTaskManager cleanly', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({});
+    final fakeBg = _FakeBackgroundTaskManager();
+    final provider = TranslationProvider(backgroundTaskManager: fakeBg);
+    await provider.cancelProcessing();
+    expect(fakeBg.cancelledCount, 1);
+    expect(provider.status, AppStateStatus.idle);
+    expect(provider.statusMessage, 'Cancelled');
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    provider.dispose();
+  });
+
+  test('VoiceMapper maps male/female speakers to exact TTS voices and preserves explicit fallback', () {
+    expect(
+      VoiceMapper.resolveVoice(langCode: 'km', genderOrSpeaker: 'male', fallback: TtsVoice.sreymom).id,
+      'km-KH-PisethNeural',
+    );
+    expect(
+      VoiceMapper.resolveVoice(langCode: 'km', genderOrSpeaker: 'female', fallback: TtsVoice.piseth).id,
+      'km-KH-SreymomNeural',
+    );
+    expect(
+      VoiceMapper.resolveVoice(langCode: 'en', genderOrSpeaker: 'male', fallback: TtsVoice.ava).id,
+      'en-US-AndrewNeural',
+    );
+    expect(
+      VoiceMapper.resolveVoice(langCode: 'km', genderOrSpeaker: 'unknown', fallback: TtsVoice.piseth).id,
+      'km-KH-PisethNeural',
+    );
+
+    const maleSeg = TimedSegment(index: 0, start: 0, end: 2, text: 'Hi', translatedText: 'សួស្តី', gender: 'M');
+    const femaleSeg = TimedSegment(index: 1, start: 2, end: 4, text: 'Hello', translatedText: 'ចាស', gender: 'F');
+    expect(maleSeg.speaker, 'male');
+    expect(femaleSeg.speaker, 'female');
+  });
+
+  test('GeminiService.parseTranslatedSegmentGender parses male/female/speaker and respects fallback', () {
+    expect(GeminiService.parseTranslatedSegmentGender({'gender': 'male'}, 'F'), 'M');
+    expect(GeminiService.parseTranslatedSegmentGender({'speaker': 'female'}, 'M'), 'F');
+    expect(GeminiService.parseTranslatedSegmentGender({'gender': 'M'}, 'F'), 'M');
+    expect(GeminiService.parseTranslatedSegmentGender({'gender': 'unknown'}, 'M'), 'M');
+    expect(GeminiService.parseTranslatedSegmentGender({'gender': 'female'}, 'M', conf: 0.45), 'M');
+  });
+
+  test('VoiceMapper.applyKhmerKeywordSafetyCheck overrides self-markers and ignores quoted speech', () {
+    expect(VoiceMapper.applyKhmerKeywordSafetyCheck('បាទ អូខេបង', 'F'), 'M');
+    expect(VoiceMapper.applyKhmerKeywordSafetyCheck('ខ្ញុំបាទយល់ព្រម', 'F'), 'M');
+    expect(VoiceMapper.applyKhmerKeywordSafetyCheck('ចាស ទៅឥឡូវ', 'M'), 'F');
+    expect(VoiceMapper.applyKhmerKeywordSafetyCheck('នាងខ្ញុំសូមអរគុណ', 'M'), 'F');
+    // Quoted speech should NOT flip the speaker's gender
+    expect(VoiceMapper.applyKhmerKeywordSafetyCheck('គាត់និយាយថា "ចាស" មុននេះ', 'M'), 'M');
+    expect(VoiceMapper.applyKhmerKeywordSafetyCheck('នាងប្រាប់ថា "បាទ" ទេ', 'F'), 'F');
+  });
+
+  test('TtsService.sanitizeTextForTts strips tags/emojis/ZWSP and escapes XML in buildSsml', () {
+    expect(TtsService.sanitizeTextForTts('[music] សួស្តី\u200b 😊 (laugh) ♪'), 'សួស្តី');
+    expect(TtsService.sanitizeTextForTts('... ♪ ♫ !!!'), '');
+    final ssml = TtsService.buildSsml(text: 'A & B < C > D', voiceId: 'km-KH-SreymomNeural');
+    expect(ssml, contains('A &amp; B &lt; C &gt; D'));
+  });
+
+  testWidgets('ScriptEditorScreen renders CapCut-style editor & supports add/delete clips',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final provider = TranslationProvider(backgroundTaskManager: NoopBackgroundTaskManager());
+    await tester.pumpWidget(
+      ChangeNotifierProvider<TranslationProvider>.value(
+        value: provider,
+        child: const MaterialApp(home: Scaffold(body: ScriptEditorScreen())),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('Export MP4'), findsOneWidget);
+    expect(find.textContaining('Piseth'), findsOneWidget);
+    expect(find.textContaining('Sreymom'), findsOneWidget);
+    expect(find.text('+ Add Voice'), findsOneWidget);
+
+    final idx = provider.addSegmentAt(2.0, translatedText: 'សួស្តីបង', gender: 'M');
+    expect(idx, 0);
+    expect(provider.result?.segments.length, 1);
+    expect(provider.result?.segments.first.gender, 'M');
+
+    provider.deleteSegment(0);
+    expect(provider.result?.segments.isEmpty, isTrue);
+  });
+}
+
+class _FakeBackgroundTaskManager extends NoopBackgroundTaskManager {
+  int cancelledCount = 0;
+
+  @override
+  Future<void> cancelTask() async {
+    cancelledCount++;
+  }
 }

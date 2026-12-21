@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/translation_model.dart';
+import '../services/background_task_service.dart';
 import '../services/error_log_service.dart';
 import '../services/export_service.dart';
 import '../services/ffmpeg_service.dart';
@@ -63,6 +65,7 @@ class TranslationProvider extends ChangeNotifier {
   final SettingsService _settingsService = SettingsService();
   final LicensingService _licensingService = LicensingService();
   final LocalWhisperService _localWhisperService = LocalWhisperService();
+  final BackgroundTaskManager _backgroundTask;
 
   AppSettings _settings = const AppSettings();
   LicenseStatus _licenseStatus = const LicenseStatus(isValid: false, message: 'Checking...');
@@ -143,9 +146,19 @@ class TranslationProvider extends ChangeNotifier {
   String? get importedSrtName => _importedSrtName;
   String? get importedAudioName => _importedAudioName;
 
-  TranslationProvider() {
+  TranslationProvider({BackgroundTaskManager? backgroundTaskManager})
+      : _backgroundTask = backgroundTaskManager ?? BackgroundTaskService.instance {
     _resetSteps();
     init();
+  }
+
+  void _updateBackgroundProgress(String title, double progress, String message) {
+    final pct = (progress * 100).round().clamp(0, 100);
+    unawaited(_backgroundTask.updateProgress(
+      title: title,
+      progress: pct,
+      body: message,
+    ));
   }
 
   Future<void> init() async {
@@ -317,6 +330,7 @@ class TranslationProvider extends ChangeNotifier {
     if (!_licenseStatus.isValid) return;
 
     _cancelled = true;
+    unawaited(_backgroundTask.cancelTask());
     try {
       await _ffmpegService.cancelAll();
     } catch (_) {}
@@ -337,6 +351,7 @@ class TranslationProvider extends ChangeNotifier {
 
   Future<void> selectVideo(VideoFileDetails video) async {
     _cancelled = true;
+    unawaited(_backgroundTask.cancelTask());
     _selectedVideo = video;
     _probeInfo = null;
     _status = AppStateStatus.idle;
@@ -355,6 +370,13 @@ class TranslationProvider extends ChangeNotifier {
     _resetSteps();
     notifyListeners();
 
+    final bgTitle = tr('Translating Video', 'កំពុងបកប្រែវីដេអូ');
+    await _backgroundTask.startTask(
+      title: bgTitle,
+      body: _statusMessage,
+      progress: 2,
+    );
+
     try {
       final probe = await _ffmpegService.probeVideo(video.path);
       _probeInfo = probe;
@@ -369,6 +391,7 @@ class TranslationProvider extends ChangeNotifier {
 
   void clearVideo() {
     _cancelled = true;
+    unawaited(_backgroundTask.cancelTask());
     _selectedVideo = null;
     _probeInfo = null;
     _status = AppStateStatus.idle;
@@ -444,6 +467,99 @@ class TranslationProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Inserts a new script/voice segment at [startSec] and re-indexes segments by start time.
+  int addSegmentAt(
+    double startSec, {
+    String translatedText = 'បន្ថែមអត្ថបទ...',
+    String gender = 'F',
+  }) {
+    final maxDur = (_probeInfo?.durationSec ?? 0) > 0
+        ? _probeInfo!.durationSec
+        : 600.0;
+    final safeStart = startSec.clamp(0.0, math.max(0.0, maxDur - 0.5)).toDouble();
+    final safeEnd = (safeStart + 2.5).clamp(safeStart + 0.4, maxDur).toDouble();
+
+    final list = List<TimedSegment>.from(_result?.segments ?? const <TimedSegment>[]);
+    final newSeg = TimedSegment(
+      index: list.length,
+      start: safeStart,
+      end: safeEnd,
+      text: translatedText,
+      translatedText: translatedText,
+      gender: TimedSegment.normalizeGender(gender),
+    );
+    list.add(newSeg);
+    list.sort((a, b) => a.start.compareTo(b.start));
+
+    int insertedIndex = 0;
+    final reindexed = <TimedSegment>[];
+    for (int i = 0; i < list.length; i++) {
+      final s = list[i];
+      if (identical(s, newSeg)) insertedIndex = i;
+      reindexed.add(s.copyWith(index: i));
+    }
+
+    _result = GeminiTranslationResult(
+      originalText: reindexed.map((s) => s.text).join('\n'),
+      translatedText: reindexed.map((s) => s.translatedText).join('\n'),
+      segments: reindexed,
+      attributionSource: _result?.attributionSource ?? 'Manual Edit',
+    );
+    notifyListeners();
+    return insertedIndex;
+  }
+
+  /// Deletes the segment at [index] and re-indexes remaining segments.
+  void deleteSegment(int index) {
+    if (_result == null || index < 0 || index >= _result!.segments.length) return;
+    final list = List<TimedSegment>.from(_result!.segments)..removeAt(index);
+    final reindexed = [
+      for (int i = 0; i < list.length; i++) list[i].copyWith(index: i),
+    ];
+    _result = GeminiTranslationResult(
+      originalText: reindexed.map((s) => s.text).join('\n'),
+      translatedText: reindexed.map((s) => s.translatedText).join('\n'),
+      segments: reindexed,
+      attributionSource: _result!.attributionSource,
+    );
+    notifyListeners();
+  }
+
+  /// Re-synthesizes TTS audio for a single segment using its assigned speaker voice
+  /// (`Piseth` for `'M'`, `Sreymom` for `'F'` in Khmer, or matching target language voice).
+  Future<bool> regenerateSegmentTts(int index) async {
+    if (_result == null || index < 0 || index >= _result!.segments.length) return false;
+    final seg = _result!.segments[index];
+    final cleanText = TtsService.sanitizeTextForTts(
+      seg.translatedText.trim().isNotEmpty ? seg.translatedText : seg.text,
+    );
+    if (cleanText.isEmpty) return false;
+
+    final voice = TtsVoice.forGenderAndLanguage(
+      _targetLanguage.code,
+      seg.gender,
+      _selectedVoice,
+    );
+
+    final bytes = await _ttsService.synthesizeSingleBytes(
+      text: cleanText,
+      voiceId: voice.id,
+    );
+    if (bytes == null || bytes.length <= 300) return false;
+
+    final tmpDir = await getTemporaryDirectory();
+    final debugDir = Directory('${tmpDir.path}/tts_debug');
+    if (!await debugDir.exists()) {
+      await debugDir.create(recursive: true);
+    }
+    final startMs = (seg.start * 1000).round();
+    final outPath = '${debugDir.path}/segment_${seg.index}_${startMs}_regen.mp3';
+    await File(outPath).writeAsBytes(bytes, flush: true);
+
+    updateSegment(index, seg.copyWith(audioPath: outPath));
+    return true;
+  }
+
   Future<void> cancelProcessing() async {
     _cancelled = true;
     _isExporting = false;
@@ -451,7 +567,10 @@ class TranslationProvider extends ChangeNotifier {
     _status = AppStateStatus.idle;
     _statusMessage = 'Cancelled';
     notifyListeners();
-    await _ffmpegService.cancelAll();
+    await _backgroundTask.cancelTask();
+    try {
+      await _ffmpegService.cancelAll();
+    } catch (_) {}
   }
 
   Future<int> importSrtFile(String path, String name) async {
@@ -513,6 +632,13 @@ class TranslationProvider extends ChangeNotifier {
     _resetSteps();
     notifyListeners();
 
+    final bgTitle = tr('Translating Video', 'កំពុងបកប្រែវីដេអូ');
+    await _backgroundTask.startTask(
+      title: bgTitle,
+      body: _statusMessage,
+      progress: 2,
+    );
+
     try {
       // Remove stale temporary run artifacts so cache stays lean on low-RAM phones
       await _ffmpegService.cleanupRunArtifacts();
@@ -553,6 +679,10 @@ class TranslationProvider extends ChangeNotifier {
         _statusMessage = 'External voice synced & ready to export!';
         _status = AppStateStatus.completed;
         notifyListeners();
+        unawaited(_backgroundTask.completeTask(
+          title: tr('Translation Complete', 'ការបកប្រែបានបញ្ចប់'),
+          body: _statusMessage,
+        ));
         return;
       }
 
@@ -573,6 +703,7 @@ class TranslationProvider extends ChangeNotifier {
             _steps[0] = _steps[0].copyWith(progress: p);
             _overallProgress = 0.02 + p * 0.18;
             notifyListeners();
+            _updateBackgroundProgress(bgTitle, _overallProgress, msg);
           },
         );
         if (_cancelled) return;
@@ -593,6 +724,7 @@ class TranslationProvider extends ChangeNotifier {
               _steps[1] = _steps[1].copyWith(progress: p);
               _overallProgress = 0.20 + p * 0.25;
               notifyListeners();
+              _updateBackgroundProgress(bgTitle, _overallProgress, msg);
             },
           );
         } else {
@@ -610,6 +742,7 @@ class TranslationProvider extends ChangeNotifier {
                 _steps[1] = _steps[1].copyWith(progress: p);
                 _overallProgress = 0.20 + p * 0.25;
                 notifyListeners();
+                _updateBackgroundProgress(bgTitle, _overallProgress, msg);
               },
             );
           } else {
@@ -622,6 +755,7 @@ class TranslationProvider extends ChangeNotifier {
                 _steps[1] = _steps[1].copyWith(progress: p);
                 _overallProgress = 0.20 + p * 0.25;
                 notifyListeners();
+                _updateBackgroundProgress(bgTitle, _overallProgress, msg);
               },
             );
           }
@@ -631,7 +765,7 @@ class TranslationProvider extends ChangeNotifier {
           throw Exception('No spoken dialogue detected in this video.');
         }
 
-        // Lightweight single-voice mode: always lock every segment to the user's selected pure voice
+        // Single-voice mode: lock all segments to the user's selected voice
         final selectedGenderCode = TimedSegment.normalizeGender(_selectedVoice.gender);
         sttSegments = sttSegments
             .map((s) => s.copyWith(gender: selectedGenderCode))
@@ -656,6 +790,7 @@ class TranslationProvider extends ChangeNotifier {
             _steps[2] = _steps[2].copyWith(progress: p);
             _overallProgress = 0.45 + p * 0.25;
             notifyListeners();
+            _updateBackgroundProgress(bgTitle, _overallProgress, msg);
           },
         );
       } else {
@@ -670,6 +805,7 @@ class TranslationProvider extends ChangeNotifier {
             _steps[2] = _steps[2].copyWith(progress: p);
             _overallProgress = 0.45 + p * 0.25;
             notifyListeners();
+            _updateBackgroundProgress(bgTitle, _overallProgress, msg);
           },
         );
       }
@@ -711,6 +847,7 @@ class TranslationProvider extends ChangeNotifier {
             _steps[3] = _steps[3].copyWith(progress: p * 0.7);
             _overallProgress = 0.70 + p * 0.20;
             _notifyProgressThrottled();
+            _updateBackgroundProgress(bgTitle, _overallProgress, msg);
           },
         );
         if (_cancelled) return;
@@ -735,10 +872,12 @@ class TranslationProvider extends ChangeNotifier {
             _steps[3] = _steps[3].copyWith(progress: 0.7 + p * 0.25);
             _overallProgress = 0.90 + p * 0.07;
             _notifyProgressThrottled();
+            _updateBackgroundProgress(bgTitle, _overallProgress, msg);
           },
         );
         if (_cancelled) return;
         _statusMessage = 'Preparing instant dubbed video preview...';
+        _updateBackgroundProgress(bgTitle, 0.98, _statusMessage);
         _previewVideoPath = await _ffmpegService.buildPreviewDubbedVideo(
           sourceVideoPath: _selectedVideo!.path,
           dubbedAudioPath: _dubbedAudioPath!,
@@ -754,14 +893,25 @@ class TranslationProvider extends ChangeNotifier {
       _statusMessage = 'Ready to preview & export!';
       _status = AppStateStatus.completed;
       notifyListeners();
+      unawaited(_backgroundTask.completeTask(
+        title: tr('Translation Complete', 'ការបកប្រែបានបញ្ចប់'),
+        body: _statusMessage,
+      ));
     } catch (e) {
       debugPrint('[PipelineError] $e');
       ErrorLogService.instance.record('Pipeline', e);
-      if (_cancelled) return;
+      if (_cancelled) {
+        unawaited(_backgroundTask.cancelTask());
+        return;
+      }
       _status = AppStateStatus.error;
       _errorMessage = e.toString().replaceAll('Exception: ', '');
       _statusMessage = 'Error: $_errorMessage';
       notifyListeners();
+      unawaited(_backgroundTask.failTask(
+        title: tr('Translation Failed', 'ការបកប្រែបានបរាជ័យ'),
+        body: _errorMessage ?? 'Unknown error',
+      ));
     }
   }
 
@@ -772,6 +922,12 @@ class TranslationProvider extends ChangeNotifier {
     _exportProgress = 0.0;
     _statusMessage = 'Rendering MP4 with Anti-Copyright Shield...';
     notifyListeners();
+    final exportBgTitle = tr('Exporting Video', 'កំពុងនាំចេញវីដេអូ');
+    await _backgroundTask.startTask(
+      title: exportBgTitle,
+      body: _statusMessage,
+      progress: 0,
+    );
     try {
       final probe = _probeInfo ?? await _ffmpegService.probeVideo(_selectedVideo!.path);
       if (_cancelled) return null;
@@ -800,15 +956,30 @@ class TranslationProvider extends ChangeNotifier {
           _exportProgress = p;
           _statusMessage = msg;
           _notifyProgressThrottled();
+          _updateBackgroundProgress(exportBgTitle, p, msg);
         },
       );
-      if (_cancelled) return null;
+      if (_cancelled) {
+        unawaited(_backgroundTask.cancelTask());
+        return null;
+      }
       _lastExportResult = res;
       await _recordExportedVideo(res);
       unawaited(_ffmpegService.cleanupTempCaches());
+      unawaited(_backgroundTask.completeTask(
+        title: tr('Export Complete', 'នាំចេញវីដេអូបានជោគជ័យ'),
+        body: res.displayLocation ?? res.filePath.split(RegExp(r'[/\\]')).last,
+      ));
       return res;
     } catch (e) {
-      if (_cancelled) return null;
+      if (_cancelled) {
+        unawaited(_backgroundTask.cancelTask());
+        return null;
+      }
+      unawaited(_backgroundTask.failTask(
+        title: tr('Export Failed', 'នាំចេញវីដេអូបានបរាជ័យ'),
+        body: e.toString().replaceAll('Exception: ', ''),
+      ));
       rethrow;
     } finally {
       _isExporting = false;

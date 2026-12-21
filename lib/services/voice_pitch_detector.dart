@@ -90,9 +90,15 @@ class VoicePitchDetector {
           pitches.sort();
           final medianHz = pitches[pitches.length ~/ 2];
           final String detected;
-          if (medianHz >= 160.0 && medianHz <= 190.0 && (lowBandSum + highBandSum) > 1e-6) {
-            // Gray-zone tie-breaker: male chest resonance vs female head resonance
-            detected = highBandSum > lowBandSum * 1.15 ? 'F' : 'M';
+          if (medianHz >= 155.0 && medianHz <= 185.0 && (lowBandSum + highBandSum) > 1e-6) {
+            // Gray-zone tie-breaker: require clear band dominance (1.30x)
+            if (highBandSum > lowBandSum * 1.30) {
+              detected = 'F';
+            } else if (lowBandSum > highBandSum * 1.30) {
+              detected = 'M';
+            } else {
+              detected = medianHz > _femaleThresholdHz ? 'F' : 'M';
+            }
           } else {
             detected = medianHz > _femaleThresholdHz ? 'F' : 'M';
           }
@@ -158,7 +164,7 @@ class VoicePitchDetector {
       energy += samples[i] * samples[i];
     }
     final rms = math.sqrt(energy / _winSamples);
-    if (rms < 0.006) return null;
+    if (rms < 0.010) return null;
 
     // YIN Cumulative Mean Normalized Difference Function (CMNDF):
     // Eliminates both octave-halving (200 Hz female -> 100 Hz male) and
@@ -190,9 +196,9 @@ class VoicePitchDetector {
       }
     }
 
-    // 2. Fallback: global minimum in [_minLag, _maxLag] if below 0.26 (rejects noisy BGM).
+    // 2. Fallback: global minimum in [_minLag, _maxLag] if below 0.20 (rejects noisy BGM).
     if (bestTau == 0) {
-      double minVal = 0.26;
+      double minVal = 0.20;
       for (int tau = _minLag; tau <= _maxLag; tau++) {
         if (cmndf[tau] < minVal) {
           minVal = cmndf[tau];
